@@ -47,6 +47,11 @@ _matrix_set = lib.GrB_Matrix_set_INT32
 _VALUES = {"rowwise": lib.GrB_ROWMAJOR, "columnwise": _COLMAJOR}
 _recorded_args = {}  # named C scalars for a Recorder; see _record_set
 
+# The functions below read ``config.config``, the dict behind ``config.get``, which is
+# about 70 ns faster per read. donfig stores the keys with the underscores of
+# graphblas.yaml whatever spelling ``config.set`` gets. It may replace the dict, so it is
+# looked up on each call.
+
 
 def get_orientation(matrix):
     """Return "rowwise" or "columnwise" for a Matrix (not a TransposedMatrix).
@@ -68,6 +73,19 @@ def set_orientation(matrix, orientation):
         check_status(status, matrix)  # pragma: no cover (safety)
 
 
+def set_new_orientation(matrix, orientation):
+    """Like ``set_orientation``, for a Matrix just made, where the set often changes nothing.
+
+    A set that changes nothing is about as fast as the get that would skip it, so this
+    reads first only when a Recorder would otherwise record a set that does nothing.
+    """
+    if _is_recording():
+        if get_orientation(matrix) != orientation:
+            _record_set(matrix, orientation)
+    elif status := _matrix_set(matrix.gb_obj[0], _VALUES[orientation], _HINT):
+        check_status(status, matrix)  # pragma: no cover (safety)
+
+
 def _record_set(matrix, orientation):
     # Named C scalars, so a Recorder shows GrB_Matrix_set_INT32(A, GrB_COLMAJOR, ...).
     # Made on first use: importing Scalar here would be circular.
@@ -86,7 +104,7 @@ def _record_set(matrix, orientation):
 
 def default_orientation():
     """Return ``config["matrix_orientation"]`` as "rowwise", "columnwise" or None."""
-    val = config.get("matrix_orientation")
+    val = config.config.get("matrix_orientation")
     if val is None or val in _ORIENTATIONS:
         return val
     try:
@@ -112,10 +130,16 @@ def parse_order(order):
 
 
 def _vote(matrix):
-    if matrix._is_transposed:
-        orientation = get_orientation(matrix._matrix)
-        return _FLIP[orientation] if TRANSPOSED_VOTE == "effective" else orientation
-    return get_orientation(matrix)
+    """Return the vote of a Matrix or TransposedMatrix, or None if it does not vote."""
+    if matrix._nrows < 2 or matrix._ncols < 2:
+        return None
+    # get_orientation, inlined: this runs for each input of each new Matrix
+    val = ffi.new("int32_t*")
+    if status := _matrix_get(matrix.gb_obj[0], val, _HINT):
+        check_status(status, matrix)  # pragma: no cover (safety)
+    if matrix._is_transposed and TRANSPOSED_VOTE == "effective":
+        return "rowwise" if val[0] == _COLMAJOR else "columnwise"
+    return "columnwise" if val[0] == _COLMAJOR else "rowwise"
 
 
 def resolve_orientation(order=None, inputs=()):
@@ -126,13 +150,21 @@ def resolve_orientation(order=None, inputs=()):
     """
     if order is not None:
         return parse_order(order)
-    if inputs and config.get("propagate_orientation"):
-        voters = [x for x in inputs if x._nrows > 1 and x._ncols > 1]
-        votes = {_vote(x) for x in voters}
-        if len(votes) == 1:
-            return votes.pop()
-        if votes and MIXED_VOTE == "first":
-            return _vote(voters[0])
+    if inputs and config.config.get("propagate_orientation"):
+        first = agreed = None
+        for x in inputs:
+            vote = _vote(x)
+            if vote is None:
+                continue
+            if first is None:
+                first = agreed = vote
+            elif vote != agreed:
+                agreed = None
+                break
+        if agreed is not None:
+            return agreed
+        if first is not None and MIXED_VOTE == "first":
+            return first
     return default_orientation()
 
 
@@ -143,4 +175,4 @@ def keeps_input_orientation(order):
     asking A. The C calls that copy (``GrB_Matrix_dup``) keep it already, so the caller
     can skip the get and set.
     """
-    return order is None and bool(config.get("propagate_orientation"))
+    return order is None and bool(config.config.get("propagate_orientation"))

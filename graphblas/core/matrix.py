@@ -30,10 +30,12 @@ from .operator import (
 )
 from .operator.select import _value_select_in_own_type
 from .orientation import (
+    _ORIENTATIONS,
     get_orientation,
     keeps_input_orientation,
     parse_order,
     resolve_orientation,
+    set_new_orientation,
     set_orientation,
 )
 from .scalar import (
@@ -243,7 +245,8 @@ class Matrix(BaseType):
     __networkx_plugin__ = "graphblas"
 
     def __new__(cls, dtype=FP64, nrows=0, ncols=0, *, order=None, name=None):
-        orientation = resolve_orientation(order)
+        # Internal callers pass an orientation resolve_orientation already returned
+        orientation = order if order in _ORIENTATIONS else resolve_orientation(order)
         self = object.__new__(cls)
         try:
             self.dtype = lookup_dtype(dtype)
@@ -257,9 +260,8 @@ class Matrix(BaseType):
         self._nrows = nrows.value
         self._ncols = ncols.value
         self._parent = None
-        # Reading first keeps a Recorder's record free of sets that change nothing
-        if orientation is not None and orientation != get_orientation(self):
-            set_orientation(self, orientation)
+        if orientation is not None:
+            set_new_orientation(self, orientation)
         return self
 
     @classmethod
@@ -3934,7 +3936,7 @@ class MatrixExpression(BaseExpression):
             return parse_order(order)
         # A custom recipe keeps its function and that function's arguments last
         args = self.args if self.cfunc_name is not None else self.args[:-2]
-        return resolve_orientation(None, _matrix_inputs(args))
+        return resolve_orientation(None, [x for x in args if isinstance(x, _MATRIX_TYPES)])
 
     def _orient_cached(self, value, order):
         """Give the value autocompute cached the orientation a new Matrix would get."""
@@ -4347,9 +4349,7 @@ utils._output_types[MatrixExpression] = Matrix
 utils._output_types[TransposedMatrix] = TransposedMatrix
 
 
-def _matrix_inputs(args):
-    """The Matrix and TransposedMatrix arguments, for ``resolve_orientation``."""
-    return [x for x in args if isinstance(x, (Matrix, TransposedMatrix))]
+_MATRIX_TYPES = (Matrix, TransposedMatrix)  # the inputs that vote; see resolve_orientation
 
 
 # Import infix to import infixmethods, which has side effects
