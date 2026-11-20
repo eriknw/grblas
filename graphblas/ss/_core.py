@@ -4,7 +4,7 @@ from ..core import ffi, lib
 from ..core.base import _expect_type
 from ..core.descriptor import lookup as descriptor_lookup
 from ..core.matrix import Matrix, TransposedMatrix
-from ..core.orientation import resolve_orientation
+from ..core.orientation import forget_global_orientation, resolve_orientation
 from ..core.scalar import _as_scalar
 from ..core.ss.config import BaseConfig
 from ..core.ss.context import global_context
@@ -242,6 +242,8 @@ class GlobalConfig(BaseConfig):
         key = key.lower()
         if key != "jit_c_control":
             super().__setitem__(key, val)
+            if key == "format":
+                forget_global_orientation()
             return
         from ..core.ss import jit_config
 

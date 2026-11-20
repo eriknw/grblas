@@ -1,3 +1,4 @@
+import functools
 import itertools
 
 import numpy as np
@@ -255,6 +256,11 @@ class MatrixConfig(BaseConfig):
         "sparsity_control": "auto",
     }
     _read_only = {"sparsity_status"}
+
+    def __setitem__(self, key, val):
+        super().__setitem__(key, val)
+        # "format" changes the orientation in place; see the comment on Matrix._orientation
+        self._parent._orientation = None
 
 
 class ss:
@@ -4275,6 +4281,10 @@ class ss:
             ),
             parent,
         )
+        # GxB_Matrix_sort stores its outputs in the direction it sorts; see Matrix._orientation
+        for M in (C, P):
+            if M is not None:
+                M._orientation = None
         return C, P
 
     def serialize(self, compression="default", level=None, **opts):
@@ -4393,6 +4403,29 @@ class ss:
         rv._nrows = rv.nrows
         rv._ncols = rv.ncols
         return rv
+
+
+def _clears_orientation(method):
+    """Wrap an ``ss`` method that can change its Matrix's orientation in place.
+
+    It clears the Matrix's cached orientation (see the comment on Matrix._orientation).
+    """
+
+    @functools.wraps(method)
+    def inner(self, *args, **kwargs):
+        try:
+            return method(self, *args, **kwargs)
+        finally:
+            self._parent._orientation = None
+
+    return inner
+
+
+# Packing takes the orientation of the packed format, and unpacking may convert first
+for _name in list(vars(ss)):
+    if _name.startswith(("pack_", "unpack")):
+        setattr(ss, _name, _clears_orientation(vars(ss)[_name]))
+del _name
 
 
 @njit(parallel=True)

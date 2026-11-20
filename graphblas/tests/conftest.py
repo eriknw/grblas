@@ -121,6 +121,11 @@ def pytest_configure(config):
         gb.config.set(propagate_orientation=False)
 
     gb.init(backend, blocking=blocking)
+    # Check every cached orientation against the C library before it is used, so a path
+    # that changes an orientation without clearing its cache fails a test
+    from graphblas.core import orientation
+
+    orientation.VERIFY_CACHE = True
     print(
         f"Running tests with {backend!r} backend, blocking={blocking}, "
         f"record={record}, mapnumpy={mapnumpy}, runslow={runslow}, seed={seed}, "

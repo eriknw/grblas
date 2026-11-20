@@ -57,6 +57,16 @@ _matrix_set = lib.GrB_Matrix_set_INT32
 _VALUES = {"rowwise": lib.GrB_ROWMAJOR, "columnwise": _COLMAJOR}
 _recorded_args = {}  # named C scalars for a Recorder; see _record_set
 _MATRIX_TYPES = ()  # (Matrix, TransposedMatrix), set by core/matrix.py, which imports this
+# Passed as ``Matrix(order=LIBRARY_DEFAULT)`` by a caller that already resolved the
+# orientation to None: keep what GrB_Matrix_new gives, without resolving again.
+LIBRARY_DEFAULT = object()
+
+# Each Matrix caches its orientation in ``Matrix._orientation`` (see the comment there for
+# what keeps it right), and this module caches SuiteSparse's global orientation in
+# ``_global``. With VERIFY_CACHE, every use of a cached value first checks it against the C
+# library and raises AssertionError if it is stale. The test suite turns it on.
+VERIFY_CACHE = False
+_global = None  # "rowwise", "columnwise", or None when not read yet
 
 # The functions below read ``config.config``, the dict behind ``config.get``, which is
 # about 70 ns faster per read. donfig stores the keys with the underscores of
@@ -67,12 +77,61 @@ _MATRIX_TYPES = ()  # (Matrix, TransposedMatrix), set by core/matrix.py, which i
 def get_orientation(matrix):
     """Return "rowwise" or "columnwise" for a Matrix (not a TransposedMatrix).
 
-    This is not recorded: like ``_nvals``, it only reads.
+    This reads the C library and refreshes the Matrix's cache. It is not recorded: like
+    ``_nvals``, it only reads.
     """
     val = ffi.new("int32_t*")
     if status := _matrix_get(matrix.gb_obj[0], val, _HINT):
         check_status(status, matrix)  # pragma: no cover (safety)
-    return "columnwise" if val[0] == _COLMAJOR else "rowwise"
+    matrix._orientation = rv = "columnwise" if val[0] == _COLMAJOR else "rowwise"
+    return rv
+
+
+def known_orientation(matrix):
+    """Return a Matrix's orientation from its cache, reading the C library if not cached."""
+    rv = matrix._orientation
+    if rv is None:
+        return get_orientation(matrix)
+    if VERIFY_CACHE:
+        _verify(matrix, rv)
+    return rv
+
+
+def _verify(matrix, cached):
+    if (current := get_orientation(matrix)) != cached:
+        raise AssertionError(
+            f"Stale orientation cache for Matrix {matrix.name}: cached {cached!r}, but it is "
+            f"stored {current!r}. A path that changes a Matrix's orientation in place must "
+            "clear Matrix._orientation."
+        )
+
+
+def global_orientation():
+    """Return the orientation GrB_Matrix_new gives a Matrix with neither one row nor one column.
+
+    It is cached: ``gb.ss.config["format"] = ...`` clears the cache, but a raw GrB_Global_set
+    (or GxB_Global_Option_set of GxB_FORMAT) does not; call ``forget_global_orientation``
+    after one. A stale value gives a new Matrix the wrong orientation, never wrong values.
+    """
+    global _global
+    if _global is None or VERIFY_CACHE:
+        val = ffi.new("int32_t*")
+        if status := lib.GrB_Global_get_INT32(lib.GrB_GLOBAL, val, _HINT):  # pragma: no cover
+            raise RuntimeError(f"GrB_Global_get_INT32 failed with status {status}")
+        current = "columnwise" if val[0] == _COLMAJOR else "rowwise"
+        if _global is not None and _global != current:
+            raise AssertionError(
+                f"Stale cache of the global orientation: cached {_global!r}, but it is "
+                f"{current!r}. Call forget_global_orientation after a raw GrB_Global_set."
+            )
+        _global = current
+    return _global
+
+
+def forget_global_orientation():
+    """Clear the cache of SuiteSparse's global orientation, after it changed."""
+    global _global
+    _global = None
 
 
 def set_orientation(matrix, orientation):
@@ -86,9 +145,9 @@ def set_orientation(matrix, orientation):
         )
     if _is_recording():
         _record_set(matrix, orientation)
-        return
-    if status := _matrix_set(matrix.gb_obj[0], _VALUES[orientation], _HINT):
+    elif status := _matrix_set(matrix.gb_obj[0], _VALUES[orientation], _HINT):
         check_status(status, matrix)  # pragma: no cover (safety)
+    matrix._orientation = orientation
 
 
 def set_new_orientation(matrix, orientation):
@@ -102,6 +161,7 @@ def set_new_orientation(matrix, orientation):
             _record_set(matrix, orientation)
     elif status := _matrix_set(matrix.gb_obj[0], _VALUES[orientation], _HINT):
         check_status(status, matrix)  # pragma: no cover (safety)
+    matrix._orientation = orientation
 
 
 def _record_set(matrix, orientation):
@@ -178,15 +238,11 @@ def _vote(matrix, rule):
     """
     if matrix._nrows == 1 or matrix._ncols == 1:
         return None
-    # get_orientation, inlined: this runs for each input of each new Matrix
-    val = ffi.new("int32_t*")
-    if status := _matrix_get(matrix.gb_obj[0], val, _HINT):
-        check_status(status, matrix)  # pragma: no cover (safety)
     if matrix._is_transposed and rule != "data":
         if rule == "abstain":
             return None
-        return "rowwise" if val[0] == _COLMAJOR else "columnwise"
-    return "columnwise" if val[0] == _COLMAJOR else "rowwise"
+        return _FLIP[known_orientation(matrix._matrix)]
+    return known_orientation(matrix._matrix if matrix._is_transposed else matrix)
 
 
 def resolve_orientation(order=None, inputs=(), shape=None):
@@ -222,10 +278,14 @@ def resolve_orientation(order=None, inputs=(), shape=None):
                 else:
                     flip = False
                     matrix = x
-                val = ffi.new("int32_t*")
-                if status := _matrix_get(matrix.gb_obj[0], val, _HINT):
-                    check_status(status, matrix)  # pragma: no cover (safety)
-                vote = "columnwise" if (val[0] == _COLMAJOR) != flip else "rowwise"
+                # known_orientation, inlined
+                vote = matrix._orientation
+                if vote is None:
+                    vote = get_orientation(matrix)
+                elif VERIFY_CACHE:
+                    _verify(matrix, vote)
+                if flip:
+                    vote = _FLIP[vote]
                 if first_only:
                     return vote
                 if agreed is None:
@@ -251,10 +311,7 @@ def new_matrix_orientation(nrows, ncols):
         return "columnwise"
     if nrows == 1:
         return "rowwise"
-    val = ffi.new("int32_t*")
-    if status := lib.GrB_Global_get_INT32(lib.GrB_GLOBAL, val, _HINT):  # pragma: no cover
-        raise RuntimeError(f"GrB_Global_get_INT32 failed with status {status}")
-    return "columnwise" if val[0] == _COLMAJOR else "rowwise"
+    return global_orientation()
 
 
 def like(*inputs):

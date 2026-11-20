@@ -29,11 +29,13 @@ def _default_config():
     prev = ffi.new("int32_t*")
     assert lib.GrB_Global_get_INT32(lib.GrB_GLOBAL, prev, hint) == 0
     assert lib.GrB_Global_set_INT32(lib.GrB_GLOBAL, lib.GrB_ROWMAJOR, hint) == 0
+    orient.forget_global_orientation()
     try:
         with gb.config.set(matrix_orientation=None, propagate_orientation=True):
             yield
     finally:
         assert lib.GrB_Global_set_INT32(lib.GrB_GLOBAL, prev[0], hint) == 0
+        orient.forget_global_orientation()
 
 
 def make(order, nrows=3, ncols=4, dtype=int):
@@ -333,15 +335,23 @@ def test_mixed_inputs(R, C, monkeypatch):
         assert (C + R).new().orientation == COL
     # "first" reads one orientation; "default" must read both. Count in the resolver alone:
     # under a Recorder, making the Matrix reads once more.
+    # Uncached, so each vote reads the C library.
     calls = []
     get = orient._matrix_get
     monkeypatch.setattr(orient, "_matrix_get", lambda *args: calls.append(1) or get(*args))
+    monkeypatch.setattr(orient, "VERIFY_CACHE", False)
+    C._orientation = R._orientation = None
     assert orient.resolve_orientation(None, [C, R], (3, 4)) == COL
     assert len(calls) == 1
     monkeypatch.setattr(orient, "MIXED_VOTE", "default")
+    C._orientation = R._orientation = None
     calls.clear()
     assert orient.resolve_orientation(None, [C, R], (3, 4)) is None  # the C default
     assert len(calls) == 2
+    # Cached, no vote reads the C library
+    calls.clear()
+    assert orient.resolve_orientation(None, [C, R], (3, 4)) is None
+    assert not calls
 
 
 def test_propagation_off(C):
@@ -425,6 +435,74 @@ def test_views_refuse_orientation():
     with pytest.raises(TypeError, match="view of a Scalar"):
         s._as_matrix().orientation = ROW
     assert s.value == 1
+
+
+def test_orientation_cache(R, monkeypatch):
+    """Each path that changes a Matrix's orientation in place clears its cached orientation.
+
+    The test suite runs with VERIFY_CACHE, so a stale cache raises wherever it is used.
+    """
+    assert orient.VERIFY_CACHE  # set by conftest.py
+    assert R._orientation == ROW
+    assert R.dup()._orientation == ROW
+    assert R.T.new()._orientation == ROW
+    if suitesparse:
+        R.ss.config["format"] = "by_col"
+        assert R._orientation is None
+        assert (R + R).new().orientation == COL
+        info = R.ss.unpack("csr")
+        assert R._orientation is None
+        R.ss.pack_csr(**info)
+        assert R._orientation is None
+        assert (R + R).new().orientation == ROW
+        info = R.ss.unpack("csc")
+        R.ss.pack_any(**info)
+        assert (R + R).new().orientation == COL
+        col = Matrix.from_coo([0, 2], [0, 0], [1, 2], nrows=3, ncols=1)
+        col.ss.config["format"] = "by_row"
+        col._as_vector()
+        assert col._orientation is None
+        assert col.orientation == COL
+    # A raw C call bypasses the cache; VERIFY_CACHE catches the stale value
+    hint = lib.GrB_STORAGE_ORIENTATION_HINT
+    D = make(ROW)
+    assert lib.GrB_Matrix_set_INT32(D.gb_obj[0], lib.GrB_COLMAJOR, hint) == 0
+    with pytest.raises(AssertionError, match="Stale orientation cache"):
+        (D + D).new()
+    # The check read the C library, which refreshed the cache; make it stale again
+    assert D._orientation == COL
+    assert lib.GrB_Matrix_set_INT32(D.gb_obj[0], lib.GrB_ROWMAJOR, hint) == 0
+    monkeypatch.setattr(orient, "VERIFY_CACHE", False)
+    assert (D + D).new().orientation == COL  # stale: the wrong orientation, right values
+    assert (D + D).new().isequal((make(ROW) + make(ROW)).new())
+    assert D.orientation == ROW  # reading refreshes the cache
+    assert (D + D).new().orientation == ROW
+
+
+def test_global_orientation_cache(monkeypatch):
+    """``gb.ss.config["format"]`` clears the cached global; a raw GrB_Global_set does not."""
+    hint = lib.GrB_STORAGE_ORIENTATION_HINT
+    assert orient.global_orientation() == ROW
+    if suitesparse:
+        gb.ss.config["format"] = "by_col"
+        try:
+            assert orient.global_orientation() == COL
+            assert Matrix(int, 3, 4, order=COL).orientation == COL
+        finally:
+            gb.ss.config["format"] = "by_row"
+        assert orient.global_orientation() == ROW
+    assert lib.GrB_Global_set_INT32(lib.GrB_GLOBAL, lib.GrB_COLMAJOR, hint) == 0
+    try:
+        with pytest.raises(AssertionError, match="Stale cache of the global orientation"):
+            orient.global_orientation()
+        orient.forget_global_orientation()
+        assert orient.global_orientation() == COL
+        # Matrix() skips a set that would change nothing, so it must know the global
+        assert Matrix(int, 3, 4, order=ROW).orientation == ROW
+        assert Matrix(int, 3, 4, order=COL).orientation == COL
+    finally:
+        assert lib.GrB_Global_set_INT32(lib.GrB_GLOBAL, lib.GrB_ROWMAJOR, hint) == 0
+        orient.forget_global_orientation()
 
 
 def test_temporaries_follow_inputs(C):

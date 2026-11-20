@@ -36,9 +36,10 @@ from .orientation import (
     _ORIENTATIONS,
 )
 from .orientation import _VALUES as _ORIENTATION_VALUES
+from .orientation import LIBRARY_DEFAULT as _LIBRARY_DEFAULT
+from .orientation import _matrix_set, get_orientation
+from .orientation import global_orientation as _global_orientation
 from .orientation import (
-    _matrix_set,
-    get_orientation,
     keeps_input_orientation,
     like,
     new_matrix_orientation,
@@ -246,7 +247,23 @@ class Matrix(BaseType):
 
     """
 
-    __slots__ = "_nrows", "_ncols", "_parent"
+    # ``_orientation`` caches how the Matrix is stored, "rowwise" or "columnwise", or is None
+    # when not known yet, so that voting for a new Matrix's orientation
+    # (core/orientation.py) needs no GrB_Matrix_get. It is set where python-graphblas sets
+    # or reads the orientation, and cleared by every python-graphblas path that can change
+    # it in place:
+    #   - the ``orientation`` setter (it sets it);
+    #   - ``ss.config["format"] = ...`` (MatrixConfig.__setitem__), which ``_as_vector`` uses;
+    #   - every ``ss.pack_*`` and ``ss.unpack*`` method (wrapped in core/ss/matrix.py);
+    #   - ``ss.sort``'s outputs, which GxB_Matrix_sort stores in the direction it sorts.
+    # Updates keep the orientation: ``<<``, assign, ``del``, ``clear``, ``resize``,
+    # ``build``, ``ss.concat`` and ``ss.build_diag`` into this Matrix, and
+    # ``ss.reshape(inplace=True)``. Raw C calls on ``gb_obj`` bypass the cache:
+    # GrB_Matrix_set_INT32 or GxB_Matrix_Option_set of the format, GxB_Matrix_pack_* and
+    # unpack_*, or another library given the handle. A stale cache can give a new Matrix the
+    # wrong orientation, never wrong values. ``A.orientation`` always reads the C library
+    # and refreshes the cache, and orientation.VERIFY_CACHE (on in the tests) checks it.
+    __slots__ = "_nrows", "_ncols", "_parent", "_orientation"
     ndim = 2
     _is_transposed = False
     _name_counter = itertools.count()
@@ -254,8 +271,13 @@ class Matrix(BaseType):
     __networkx_plugin__ = "graphblas"
 
     def __new__(cls, dtype=FP64, nrows=0, ncols=0, *, order=None, name=None):
-        # Internal callers pass an orientation resolve_orientation already returned
-        orientation = order if order is None or order in _ORIENTATIONS else parse_order(order)
+        # Internal callers pass an orientation resolve_orientation already returned, or
+        # LIBRARY_DEFAULT when it returned None
+        resolve = order is None
+        if resolve or order is _LIBRARY_DEFAULT:
+            orientation = None
+        else:
+            orientation = order if order in _ORIENTATIONS else parse_order(order)
         self = object.__new__(cls)
         try:
             self.dtype = lookup_dtype(dtype)
@@ -269,14 +291,25 @@ class Matrix(BaseType):
         self._nrows = nrows.value
         self._ncols = ncols.value
         self._parent = None
-        if orientation is None:
+        if resolve:
             orientation = resolve_orientation(None, shape=(self._nrows, self._ncols))
-        if orientation is not None:
+        if orientation is None:
+            self._orientation = None  # GrB_Matrix_new's choice, read when first needed
+            return self
+        # What GrB_Matrix_new gave: SuiteSparse's shape rule, else its global format
+        if self._ncols == 1:
+            given = "columnwise"
+        elif self._nrows == 1:
+            given = "rowwise"
+        else:
+            given = _global_orientation()
+        if orientation != given:
             # set_new_orientation, inlined for every new Matrix
             if _is_recording():
                 set_new_orientation(self, orientation)
             elif status := _matrix_set(self.gb_obj[0], _ORIENTATION_VALUES[orientation], _HINT):
                 check_status(status, self)  # pragma: no cover (safety)
+        self._orientation = orientation
         return self
 
     @classmethod
@@ -288,6 +321,7 @@ class Matrix(BaseType):
         self._nrows = nrows
         self._ncols = ncols
         self._parent = parent
+        self._orientation = None
         return self
 
     def __del__(self):
@@ -932,6 +966,7 @@ class Matrix(BaseType):
             new_mat = ffi_new("GrB_Matrix*")
             rv = Matrix._from_obj(new_mat, self.dtype, self._nrows, self._ncols, name=name)
             call("GrB_Matrix_dup", [_Pointer(rv), self])
+            rv._orientation = self._orientation  # GrB_Matrix_dup keeps it
         return rv
 
     def diag(self, k=0, dtype=None, *, name=None, **opts):
@@ -3975,15 +4010,17 @@ class MatrixExpression(BaseExpression):
             dtype = self.dtype
         # A custom recipe's function and arguments tuple, last in args, do not vote
         order = resolve_orientation(order, self.args, (self._nrows, self._ncols))
+        if order is None:
+            order = _LIBRARY_DEFAULT  # resolved: do not resolve again
         return Matrix(dtype, self._nrows, self._ncols, order=order, name=name)
 
-    def _orientation(self, order):
+    def _resolved_orientation(self, order):
         """The orientation of a new Matrix computed from this expression."""
         return resolve_orientation(order, self.args, (self._nrows, self._ncols))
 
     def _orient_cached(self, value, order):
         """Give the value autocompute cached the orientation a new Matrix would get."""
-        orientation = self._orientation(order)
+        orientation = self._resolved_orientation(order)
         if orientation is not None and orientation != get_orientation(value):
             set_orientation(value, orientation)
 
