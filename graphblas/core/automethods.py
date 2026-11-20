@@ -242,6 +242,10 @@ def nvals(self):
     return self._get_value("nvals")
 
 
+def orientation(self):
+    return self._get_value("orientation")
+
+
 def outer(self):
     return self._get_value("outer")
 
@@ -442,6 +446,7 @@ def _main():
         "kronecker",
         "mxm",
         "mxv",
+        "orientation",
         "power",
         "reduce_columnwise",
         "reduce_rowwise",

@@ -375,7 +375,7 @@ class MatrixInfixExpr(InfixExprBase):
     __networkx_backend__ = "graphblas"
     __networkx_plugin__ = "graphblas"
 
-    def __init__(self, left, right, order=None):
+    def __init__(self, left, right):
         super().__init__(left, right)
         if left.ndim == 1:
             self._nrows = right._nrows
@@ -396,12 +396,16 @@ class MatrixInfixExpr(InfixExprBase):
     def shape(self):
         return (self._nrows, self._ncols)
 
+    def new(self, dtype=None, *, mask=None, order=None, name=None, **opts):
+        # MatrixExpression.new uses a value autocompute cached, as InfixExprBase.new does
+        return self._to_expr().new(dtype, mask=mask, order=order, name=name, **opts)
+
     @wrapdoc(Matrix.dup)
-    def dup(self, dtype=None, *, clear=False, mask=None, name=None, **opts):
+    def dup(self, dtype=None, *, clear=False, mask=None, order=None, name=None, **opts):
         if clear:
             expr = self._to_expr()
-            return expr.dup(dtype, clear=clear, name=name, **opts)
-        return self.new(dtype, mask=mask, name=name, **opts)
+            return expr.dup(dtype, clear=clear, order=order, name=name, **opts)
+        return self.new(dtype, mask=mask, order=order, name=name, **opts)
 
     # Begin auto-generated code: Matrix
     S = wrapdoc(Matrix.S)(property(automethods.S))
@@ -434,6 +438,7 @@ class MatrixInfixExpr(InfixExprBase):
     mxv = wrapdoc(Matrix.mxv)(property(automethods.mxv))
     name = wrapdoc(Matrix.name)(property(automethods.name)).setter(automethods._set_name)
     nvals = wrapdoc(Matrix.nvals)(property(automethods.nvals))
+    orientation = wrapdoc(Matrix.orientation)(property(automethods.orientation))
     power = wrapdoc(Matrix.power)(property(automethods.power))
     reduce_columnwise = wrapdoc(Matrix.reduce_columnwise)(property(automethods.reduce_columnwise))
     reduce_rowwise = wrapdoc(Matrix.reduce_rowwise)(property(automethods.reduce_rowwise))

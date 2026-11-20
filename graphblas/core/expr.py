@@ -331,15 +331,20 @@ class AmbiguousAssignOrExtract:
 
         dtype and mask are the only controllable parameters.
         """
-        if input_mask is not None:
-            if mask is not None:
-                raise TypeError("mask and input_mask arguments cannot both be given")
-            from .mask import _check_mask
-
-            input_mask = _check_mask(input_mask, self.parent)
-            mask = self._input_mask_to_mask(input_mask, **opts)
+        mask = self._extract_mask(mask, input_mask, opts)
         delayed_extractor = self.parent._prep_for_extract(self.resolved_indexes)
         return delayed_extractor.new(dtype, mask=mask, name=name, **opts)
+
+    def _extract_mask(self, mask, input_mask, opts):
+        """Return the mask for an extract given ``mask=`` or ``input_mask=``."""
+        if input_mask is None:
+            return mask
+        if mask is not None:
+            raise TypeError("mask and input_mask arguments cannot both be given")
+        from .mask import _check_mask
+
+        input_mask = _check_mask(input_mask, self.parent)
+        return self._input_mask_to_mask(input_mask, **opts)
 
     def _extract_delayed(self):
         """Return an Expression object, treating this as an extract call."""

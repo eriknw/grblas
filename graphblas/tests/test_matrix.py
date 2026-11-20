@@ -5483,9 +5483,3 @@ def test_transpose_hint():
         v.transpose
     # .T still works
     assert A.T.shape == (3, 3)
-
-
-def test_setting_orientation(A):
-    A = gb.Matrix.from_csc([0, 2, 3, 3, 5], [1, 3, 7, 6, 20], [10, 20, 30, 40, 50])
-    B = A.T.new(order="col")
-    assert B.ss.orientation == "columnwise"

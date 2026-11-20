@@ -4,6 +4,7 @@ from ..core import ffi, lib
 from ..core.base import _expect_type
 from ..core.descriptor import lookup as descriptor_lookup
 from ..core.matrix import Matrix, TransposedMatrix
+from ..core.orientation import resolve_orientation
 from ..core.scalar import _as_scalar
 from ..core.ss.config import BaseConfig
 from ..core.ss.context import global_context
@@ -69,7 +70,7 @@ def diag(x, k=0, dtype=None, *, name=None, **opts):
     return rv
 
 
-def concat(tiles, dtype=None, *, name=None, **opts):
+def concat(tiles, dtype=None, *, order=None, name=None, **opts):
     """GxB_Matrix_concat.
 
     Concatenate a 2D list of Matrix objects into a new Matrix, or a 1D list of
@@ -79,6 +80,9 @@ def concat(tiles, dtype=None, *, name=None, **opts):
     Vectors may be used as ``Nx1`` Matrix objects when creating a new Matrix.
 
     This performs the opposite operation as ``split``.
+
+    ``order=`` gives the orientation of a new Matrix (see ``Matrix.orientation``).
+    By default it is the orientation of the Matrix tiles when they agree.
 
     See Also
     --------
@@ -94,9 +98,13 @@ def concat(tiles, dtype=None, *, name=None, **opts):
             dtype = tiles[0][0].dtype
         nrows = sum(row_tiles[0]._nrows for row_tiles in tiles)
         ncols = sum(tile._ncols for tile in tiles[0])
-        rv = Matrix(dtype, nrows=nrows, ncols=ncols, name=name)
+        # Vector and Scalar tiles are n-by-1 Matrix views by now, which do not vote
+        order = resolve_orientation(order, [tile for row in tiles for tile in row])
+        rv = Matrix(dtype, nrows=nrows, ncols=ncols, order=order, name=name)
         rv.ss._concat(tiles, m, n, opts)
     else:
+        if order is not None:
+            raise TypeError("order= may only be given when concatenating into a Matrix")
         if dtype is None:
             dtype = tiles[0].dtype
         size = sum(tile._nrows for tile in tiles)

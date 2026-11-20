@@ -637,7 +637,10 @@ class BaseExpression:
     def new(self, dtype=None, *, mask=None, name=None, **opts):
         return self._new(dtype, mask, name, **opts)
 
-    def _new(self, dtype, mask, name, is_cscalar=None, **opts):
+    def _new(self, dtype, mask, name, is_cscalar=None, order=None, **opts):
+        if order is not None and self.ndim != 2:
+            # MatrixExpression.new passes it; here it came in a Scalar's ``**opts``
+            raise TypeError(f"order= is only for a new Matrix, not a {self.output_type.__name__}")
         if (
             mask is None
             and self._value is not None
@@ -649,14 +652,18 @@ class BaseExpression:
             if self._is_scalar and self._value._is_cscalar != is_cscalar:
                 return self._value.dup(is_cscalar=is_cscalar, name=name)
             rv = self._value
+            if self.ndim == 2:
+                self._orient_cached(rv, order)
             if name is not None:
                 rv.name = name
             self._value = None
             return rv
-        if is_cscalar is None:
-            output = self.construct_output(dtype, name=name)
-        else:
+        if is_cscalar is not None:
             output = self.construct_output(dtype, name=name, is_cscalar=is_cscalar)
+        elif order is not None:
+            output = self.construct_output(dtype, order=order, name=name)
+        else:
+            output = self.construct_output(dtype, name=name)
         if self.op is not None and self.op.opclass == "Aggregator":
             updater = output(mask=mask, **opts)
             self.op._new(updater, self)

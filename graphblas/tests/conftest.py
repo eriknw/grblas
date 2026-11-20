@@ -114,11 +114,18 @@ def pytest_configure(config):
     config.runslow = runslow
 
     gb.config.set(autocompute=False, mapnumpy=mapnumpy)
+    # Not randomized: a columnwise default changes reprs and to_coo order that tests assert
+    if (orientation := config.getoption("--orientation", None)) is not None:
+        gb.config.set(matrix_orientation=orientation)
+    if config.getoption("propagate_orientation", None) is False:
+        gb.config.set(propagate_orientation=False)
 
     gb.init(backend, blocking=blocking)
     print(
         f"Running tests with {backend!r} backend, blocking={blocking}, "
-        f"record={record}, mapnumpy={mapnumpy}, runslow={runslow}, seed={seed}"
+        f"record={record}, mapnumpy={mapnumpy}, runslow={runslow}, seed={seed}, "
+        f"matrix_orientation={gb.config['matrix_orientation']!r}, "
+        f"propagate_orientation={gb.config['propagate_orientation']}"
     )
     if record:
         rec = gb.Recorder()

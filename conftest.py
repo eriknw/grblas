@@ -40,3 +40,16 @@ def pytest_addoption(parser):
         help="don't map numpy ops to GraphBLAS ops",
     )
     parser.addoption("--randomly", action="store_true", help="run random test config")
+    parser.addoption(
+        "--orientation",
+        default=None,
+        choices=["rowwise", "columnwise"],
+        help='set graphblas.config["matrix_orientation"], the default orientation of matrices',
+    )
+    parser.addoption(
+        "--no-propagate-orientation",
+        dest="propagate_orientation",
+        default=None,
+        action="store_false",
+        help='set graphblas.config["propagate_orientation"] to False',
+    )

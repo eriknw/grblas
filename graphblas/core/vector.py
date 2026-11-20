@@ -703,13 +703,16 @@ class Vector(BaseType):
             call("GrB_Vector_dup", [_Pointer(rv), self])
         return rv
 
-    def diag(self, k=0, *, name=None):
+    def diag(self, k=0, *, order=None, name=None):
         """Return a Matrix with values on the diagonal built from the Vector.
 
         Parameters
         ----------
         k : int
             Off-diagonal offset in the Matrix.
+        order : {"rowwise", "columnwise"}, optional
+            Storage orientation of the Matrix. The default is
+            ``graphblas.config["matrix_orientation"]``; see ``Matrix.orientation``.
         name : str, optional
             Name to give the new Matrix.
 
@@ -719,11 +722,15 @@ class Vector(BaseType):
 
         """
         from .matrix import Matrix
+        from .orientation import get_orientation, resolve_orientation, set_orientation
 
+        orientation = resolve_orientation(order)
         k = _as_scalar(k, INT64, is_cscalar=True)
         n = self._size + abs(k.value)
         rv = Matrix._from_obj(ffi_new("GrB_Matrix*"), self.dtype, n, n, name=name)
         call("GrB_Matrix_diag", [_Pointer(rv), self, k])
+        if orientation is not None and orientation != get_orientation(rv):
+            set_orientation(rv, orientation)
         return rv
 
     def wait(self, how="materialize"):

@@ -64,11 +64,24 @@ class Mask:
         >>> val(~self) << True
         >>> val(~mask) << True
 
+        For a Matrix mask, ``order=`` gives the orientation of the new Matrix (see
+        ``Matrix.orientation``). By default it is the orientation of the mask's Matrix.
         """
         if dtype is None:
             dtype = BOOL
+        if self.parent.ndim == 2:
+            # Imported here: this module loads before orientation's dependencies
+            from .orientation import parse_order, resolve_orientation, set_orientation
+
+            order = parse_order(order)
+        elif order is not None:
+            raise TypeError("order= may only be given for a Matrix mask")
         if mask is None:
-            val = type(self.parent)(dtype, *self.parent.shape, name=name)
+            if self.parent.ndim == 2:
+                kwargs = {"order": resolve_orientation(order, [self.parent])}
+            else:
+                kwargs = {}
+            val = type(self.parent)(dtype, *self.parent.shape, name=name, **kwargs)
             if complement:
                 val(~self, **opts) << True
             else:
@@ -78,7 +91,11 @@ class Mask:
         mask = _check_mask(mask)
         d = _COMPLEMENT_MASKS if complement else _COMBINE_MASKS
         func = d[type(self), type(mask)]
-        return func(self, mask, dtype, name, opts)
+        val = func(self, mask, dtype, name, opts)
+        if order is not None and val.orientation != order:
+            # The recipes give the orientation the masks' matrices vote for
+            set_orientation(val, order)
+        return val
 
     def __and__(self, other, **opts):
         """Return the intersection of two masks as a new mask.

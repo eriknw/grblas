@@ -1,0 +1,146 @@
+"""The storage orientation of a Matrix, and the one rule that picks it for a new Matrix.
+
+A Matrix is stored rowwise (by row, as CSR) or columnwise (by column, as CSC). The
+values are the same either way; the orientation changes how fast operations run and the
+order of ``to_coo(sort=True)``.
+
+Every path that creates a Matrix calls ``resolve_orientation``, which returns, in order:
+
+1. the orientation the caller asked for with ``order=``;
+2. if ``config["propagate_orientation"]`` is true, the orientation of the operation's
+   Matrix inputs, when they all agree. Vectors, Scalars and masks do not vote, nor does
+   a Matrix with fewer than two rows or columns: SuiteSparse:GraphBLAS stores one by
+   its shape (n-by-1 by column), and a Vector cast to a Matrix is one.
+3. ``config["matrix_orientation"]``. None (the default) leaves the orientation the C
+   library gives, which for SuiteSparse:GraphBLAS is its global format,
+   ``gb.ss.config["format"]`` (rowwise unless changed).
+
+Updating an existing Matrix (``C << expr``, ``C(mask) << expr``) never changes its
+orientation; only ``C.orientation = ...`` does.
+"""
+
+from .. import config
+from ..dtypes import INT32
+from ..exceptions import check_status
+from . import ffi, lib
+from .base import _is_recording, call
+from .utils import get_order
+
+# How ``A.T`` votes:
+# - "data": as A is stored, so ``A.T.new()`` of a columnwise A is columnwise. A program
+#   that keeps all its matrices columnwise stays columnwise through transposes.
+# - "effective": the flipped orientation, which is how ``A.T`` is laid out and what
+#   ``A.T.orientation`` reports. ``A.T.new()`` is then a copy with no transpose.
+TRANSPOSED_VOTE = "data"
+
+# What a new Matrix gets when its Matrix inputs disagree:
+# - "default": the default, step 3 above.
+# - "first": the vote of the first Matrix input.
+MIXED_VOTE = "default"
+
+_ORIENTATIONS = ("rowwise", "columnwise")  # indexed by GrB_ROWMAJOR (0) and GrB_COLMAJOR (1)
+_FLIP = {"rowwise": "columnwise", "columnwise": "rowwise"}
+_HINT = lib.GrB_STORAGE_ORIENTATION_HINT
+_COLMAJOR = lib.GrB_COLMAJOR
+_matrix_get = lib.GrB_Matrix_get_INT32
+_matrix_set = lib.GrB_Matrix_set_INT32
+_VALUES = {"rowwise": lib.GrB_ROWMAJOR, "columnwise": _COLMAJOR}
+_recorded_args = {}  # named C scalars for a Recorder; see _record_set
+
+
+def get_orientation(matrix):
+    """Return "rowwise" or "columnwise" for a Matrix (not a TransposedMatrix).
+
+    This is not recorded: like ``_nvals``, it only reads.
+    """
+    val = ffi.new("int32_t*")
+    if status := _matrix_get(matrix.gb_obj[0], val, _HINT):
+        check_status(status, matrix)  # pragma: no cover (safety)
+    return "columnwise" if val[0] == _COLMAJOR else "rowwise"
+
+
+def set_orientation(matrix, orientation):
+    """Store a Matrix by ``orientation`` ("rowwise" or "columnwise"), converting its data."""
+    if _is_recording():
+        _record_set(matrix, orientation)
+        return
+    if status := _matrix_set(matrix.gb_obj[0], _VALUES[orientation], _HINT):
+        check_status(status, matrix)  # pragma: no cover (safety)
+
+
+def _record_set(matrix, orientation):
+    # Named C scalars, so a Recorder shows GrB_Matrix_set_INT32(A, GrB_COLMAJOR, ...).
+    # Made on first use: importing Scalar here would be circular.
+    if not _recorded_args:
+        from .scalar import Scalar
+
+        for key, name in [
+            (_HINT, "GrB_STORAGE_ORIENTATION_HINT"),
+            ("rowwise", "GrB_ROWMAJOR"),
+            ("columnwise", "GrB_COLMAJOR"),
+        ]:
+            value = _HINT if key == _HINT else _VALUES[key]
+            _recorded_args[key] = Scalar.from_value(value, INT32, name=name, is_cscalar=True)
+    call("GrB_Matrix_set_INT32", [matrix, _recorded_args[orientation], _recorded_args[_HINT]])
+
+
+def default_orientation():
+    """Return ``config["matrix_orientation"]`` as "rowwise", "columnwise" or None."""
+    val = config.get("matrix_orientation")
+    if val is None or val in _ORIENTATIONS:
+        return val
+    try:
+        return get_order(val)
+    except (AttributeError, ValueError):
+        raise ValueError(
+            "Bad value for graphblas.config['matrix_orientation'] (or the "
+            f"GRAPHBLAS_MATRIX_ORIENTATION environment variable): {val!r}. "
+            'Must be "rowwise", "columnwise" (or an alias such as "row", "col", "C", "F"), '
+            "or None"
+        ) from None
+
+
+def parse_order(order):
+    """Parse an explicit ``order=`` argument; None stays None."""
+    if order is None or order in _ORIENTATIONS:
+        return order
+    if not isinstance(order, str):
+        raise TypeError(
+            f'order must be "rowwise", "columnwise" or None, not {type(order).__name__}'
+        )
+    return get_order(order)
+
+
+def _vote(matrix):
+    if matrix._is_transposed:
+        orientation = get_orientation(matrix._matrix)
+        return _FLIP[orientation] if TRANSPOSED_VOTE == "effective" else orientation
+    return get_orientation(matrix)
+
+
+def resolve_orientation(order=None, inputs=()):
+    """Return the orientation of a new Matrix, or None to keep what the C library gives.
+
+    ``order`` is the caller's ``order=`` argument. ``inputs`` are the operation's Matrix
+    and TransposedMatrix inputs; the caller leaves out Vectors, Scalars and masks.
+    """
+    if order is not None:
+        return parse_order(order)
+    if inputs and config.get("propagate_orientation"):
+        voters = [x for x in inputs if x._nrows > 1 and x._ncols > 1]
+        votes = {_vote(x) for x in voters}
+        if len(votes) == 1:
+            return votes.pop()
+        if votes and MIXED_VOTE == "first":
+            return _vote(voters[0])
+    return default_orientation()
+
+
+def keeps_input_orientation(order):
+    """Whether a copy of one Matrix, such as ``A.dup()``, takes A's orientation.
+
+    It does when ``resolve_orientation(order, [A])`` would return A's orientation without
+    asking A. The C calls that copy (``GrB_Matrix_dup``) keep it already, so the caller
+    can skip the get and set.
+    """
+    return order is None and bool(config.get("propagate_orientation"))

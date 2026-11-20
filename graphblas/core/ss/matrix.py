@@ -17,6 +17,12 @@ from ...exceptions import (
 from .. import NULL, _has_numba, ffi, lib
 from ..base import call
 from ..operator import get_typed_op
+from ..orientation import (
+    get_orientation,
+    keeps_input_orientation,
+    resolve_orientation,
+    set_orientation,
+)
 from ..utils import (
     _CArray,
     _distinct_buffers,
@@ -319,21 +325,8 @@ class ss:
 
     @property
     def orientation(self):
-        parent = self._parent
-        format_ptr = ffi_new("int32_t*")
-        check_status(
-            lib.GxB_Matrix_Option_get_INT32(parent._carg, lib.GxB_FORMAT, format_ptr),
-            parent,
-        )
-        if format_ptr[0] == lib.GxB_BY_COL:
-            return "columnwise"
-        return "rowwise"
-
-    @orientation.setter
-    def orientation(self, order):
-        if order == "columnwise":
-            return "columnwise"
-        return "rowwise"
+        """The same as ``Matrix.orientation``, which may also be set."""
+        return self._parent.orientation
 
     def build_diag(self, vector, k=0, **opts):
         """GxB_Matrix_diag.
@@ -4032,6 +4025,12 @@ class ss:
                 get_descriptor(**opts),
             ],
         )
+        # GxB_Matrix_reshapeDup keeps the orientation of the parent. ``order`` here is the
+        # order to read and fill elements in, not the orientation of the new Matrix.
+        if not keeps_input_orientation(None):
+            orientation = resolve_orientation(None, [parent])
+            if orientation is not None and orientation != get_orientation(rv):
+                set_orientation(rv, orientation)
         return rv
 
     def selectk(self, how, k, order="rowwise", *, name=None):

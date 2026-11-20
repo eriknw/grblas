@@ -29,6 +29,13 @@ from .operator import (
     op_from_string,
 )
 from .operator.select import _value_select_in_own_type
+from .orientation import (
+    get_orientation,
+    keeps_input_orientation,
+    parse_order,
+    resolve_orientation,
+    set_orientation,
+)
 from .scalar import (
     _COMPLETE,
     _MATERIALIZE,
@@ -220,8 +227,9 @@ class Matrix(BaseType):
         Number of rows.
     ncols : int
         Number of columns.
-    order : str, optional
-        Orientation of the Matrix.
+    order : {"rowwise", "columnwise"}, optional
+        Storage orientation of the Matrix. The default is
+        ``graphblas.config["matrix_orientation"]``; see :attr:`orientation`.
     name : str, optional
         Name to give the Matrix. This will be displayed in the ``__repr__``.
 
@@ -234,7 +242,8 @@ class Matrix(BaseType):
     __networkx_backend__ = "graphblas"
     __networkx_plugin__ = "graphblas"
 
-    def __new__(cls, dtype=FP64, nrows=0, ncols=0, order=None, *, name=None):
+    def __new__(cls, dtype=FP64, nrows=0, ncols=0, *, order=None, name=None):
+        orientation = resolve_orientation(order)
         self = object.__new__(cls)
         try:
             self.dtype = lookup_dtype(dtype)
@@ -248,8 +257,9 @@ class Matrix(BaseType):
         self._nrows = nrows.value
         self._ncols = ncols.value
         self._parent = None
-        if order is not None and backend == "suitesparse":
-            self.ss.orientation = get_order(order)
+        # Reading first keeps a Recorder's record free of sets that change nothing
+        if orientation is not None and orientation != get_orientation(self):
+            set_orientation(self, orientation)
         return self
 
     @classmethod
@@ -326,15 +336,25 @@ class Matrix(BaseType):
             pieces = self.ss.export(raw=True)
         else:
             rows, cols, vals = self.to_coo(sort=False)
-            pieces = (rows, cols, vals, self.dtype, self._nrows, self._ncols)
+            pieces = (rows, cols, vals, self.dtype, self._nrows, self._ncols, self.orientation)
         return self._deserialize, (pieces, self.name)
 
     @staticmethod
     def _deserialize(pieces, name):
         if backend == "suitesparse":
             return Matrix.ss.import_any(name=name, **pieces)
-        rows, cols, vals, dtype, nrows, ncols = pieces
-        return Matrix.from_coo(rows, cols, vals, dtype, nrows=nrows, ncols=ncols, name=name)
+        # Pickles from before the orientation was saved have six pieces
+        rows, cols, vals, dtype, nrows, ncols, *orientation = pieces
+        return Matrix.from_coo(
+            rows,
+            cols,
+            vals,
+            dtype,
+            nrows=nrows,
+            ncols=ncols,
+            order=orientation[0] if orientation else None,
+            name=name,
+        )
 
     @property
     def S(self):
@@ -640,6 +660,28 @@ class Matrix(BaseType):
         """
         return TransposedMatrix(self)
 
+    @property
+    def orientation(self):
+        """How the Matrix is stored: "rowwise" (by row, as CSR) or "columnwise" (by column).
+
+        The orientation does not change the values; it changes which operations are fast
+        and the order of ``to_coo(sort=True)``. Assigning to it converts the Matrix in
+        place, as in ``A.orientation = "columnwise"``. Aliases such as "row", "col",
+        "C" and "F" are also accepted.
+
+        A new Matrix takes the orientation from ``order=`` if given, else from the
+        Matrix inputs of the operation that makes it when they agree, else from
+        ``graphblas.config["matrix_orientation"]``. Updating a Matrix, as in
+        ``C << A @ B``, keeps its orientation.
+        """
+        return get_orientation(self)
+
+    @orientation.setter
+    def orientation(self, value):
+        if value is None:
+            raise TypeError('orientation must be "rowwise" or "columnwise", not None')
+        set_orientation(self, parse_order(value))
+
     def clear(self):
         """In-place operation which clears all values in the Matrix.
 
@@ -719,7 +761,10 @@ class Matrix(BaseType):
         if sort and backend != "suitesparse":
             col = c_columns.array
             row = c_rows.array
-            ind = np.lexsort((col, row))  # sort by rows, then columns
+            if get_orientation(self) == "columnwise":
+                ind = np.lexsort((row, col))  # sort by columns, then rows
+            else:
+                ind = np.lexsort((col, row))  # sort by rows, then columns
             return (
                 row[ind] if rows else None,
                 col[ind] if columns else None,
@@ -819,7 +864,7 @@ class Matrix(BaseType):
         if not dup_op_given and self._nvals < n:
             raise ValueError("Duplicate indices found, must provide `dup_op` BinaryOp")
 
-    def dup(self, dtype=None, *, clear=False, mask=None, name=None, **opts):
+    def dup(self, dtype=None, *, clear=False, mask=None, order=None, name=None, **opts):
         """Create a duplicate of the Matrix.
 
         This is a full copy, not a view on the original.
@@ -833,6 +878,9 @@ class Matrix(BaseType):
         mask : Mask, optional
             Mask controlling which elements of the original to
             include in the copy.
+        order : {"rowwise", "columnwise"}, optional
+            Storage orientation of the new Matrix. By default it is the orientation
+            of this Matrix; see :attr:`orientation`.
         name : str, optional
             Name to give the Matrix.
 
@@ -841,10 +889,19 @@ class Matrix(BaseType):
         Matrix
 
         """
-        if dtype is not None or mask is not None or clear:
+        use_dup = dtype is None and mask is None and not clear
+        if keeps_input_orientation(order):
+            # GrB_Matrix_dup keeps the orientation; a new Matrix must be given it
+            orientation = None if use_dup else get_orientation(self)
+        else:
+            orientation = resolve_orientation(order, [self])
+            if use_dup and orientation is not None and orientation != get_orientation(self):
+                # Copy into the new orientation in one pass, not GrB_Matrix_dup and convert
+                use_dup = False
+        if not use_dup:
             if dtype is None:
                 dtype = self.dtype
-            rv = Matrix(dtype, nrows=self._nrows, ncols=self._ncols, name=name)
+            rv = Matrix(dtype, nrows=self._nrows, ncols=self._ncols, order=orientation, name=name)
             if not clear:
                 if rv.dtype._is_udt or self.dtype._is_udt:
                     # ``<<``, not assign: a UDT of another type casts in one pass.
@@ -1004,6 +1061,7 @@ class Matrix(BaseType):
         nrows=None,
         ncols=None,
         dup_op=None,
+        order=None,
         name=None,
     ):
         """Create a new Matrix from row and column indices and values.
@@ -1034,6 +1092,9 @@ class Matrix(BaseType):
         dup_op : :class:`~graphblas.core.operator.BinaryOp`, optional
             Function used to combine values if duplicate indices are found.
             Leaving ``dup_op=None`` will raise an error if duplicates are found.
+        order : {"rowwise", "columnwise"}, optional
+            Storage orientation of the Matrix. The default is
+            ``graphblas.config["matrix_orientation"]``; see :attr:`orientation`.
         name : str, optional
             Name to give the Matrix.
 
@@ -1061,7 +1122,7 @@ class Matrix(BaseType):
                 raise ValueError("No column indices provided. Unable to infer ncols.")
             ncols = int(columns.max()) + 1
         # Create the new matrix
-        C = cls(dtype, nrows, ncols, name=name)
+        C = cls(dtype, nrows, ncols, order=order, name=name)
         if values.ndim == 0:
             if dup_op is not None:
                 raise ValueError(
@@ -1089,6 +1150,7 @@ class Matrix(BaseType):
         nrows=None,
         ncols=None,
         dup_op=None,
+        order=None,
         name=None,
     ):
         """Create a new Matrix from edgelist of (row, col) pairs or (row, col, value) triples.
@@ -1115,6 +1177,9 @@ class Matrix(BaseType):
         dup_op : :class:`~graphblas.core.operator.BinaryOp`, optional
             Function used to combine values if duplicate indices are found.
             Leaving ``dup_op=None`` will raise an error if duplicates are found.
+        order : {"rowwise", "columnwise"}, optional
+            Storage orientation of the Matrix. The default is
+            ``graphblas.config["matrix_orientation"]``; see :attr:`orientation`.
         name : str, optional
             Name to give the Matrix.
 
@@ -1171,7 +1236,15 @@ class Matrix(BaseType):
                 "Too many sources of values: from `edgelist` triples and from `values=` argument"
             )
         return cls.from_coo(
-            rows, cols, values, dtype, nrows=nrows, ncols=ncols, dup_op=dup_op, name=name
+            rows,
+            cols,
+            values,
+            dtype,
+            nrows=nrows,
+            ncols=ncols,
+            dup_op=dup_op,
+            order=order,
+            name=name,
         )
 
     @classmethod
@@ -1532,7 +1605,7 @@ class Matrix(BaseType):
         return cls.from_coo(row_indices, cols, values, dtype, nrows=nrows, ncols=ncols, name=name)
 
     @classmethod
-    def from_scalar(cls, value, nrows, ncols, dtype=None, *, name=None, **opts):
+    def from_scalar(cls, value, nrows, ncols, dtype=None, *, order=None, name=None, **opts):
         """Create a fully dense Matrix filled with a scalar value.
 
         For SuiteSparse:GraphBLAS backend, this creates an iso-valued full Matrix
@@ -1553,6 +1626,9 @@ class Matrix(BaseType):
         dtype : DataType, optional
             Data type of the Matrix. If not provided, the scalar value will be
             inspected to choose an appropriate dtype.
+        order : {"rowwise", "columnwise"}, optional
+            Storage orientation of the Matrix. The default is
+            ``graphblas.config["matrix_orientation"]``; see :attr:`orientation`.
         name : str, optional
             Name to give the Matrix.
 
@@ -1583,17 +1659,22 @@ class Matrix(BaseType):
             dtype = value.dtype
         else:
             dtype = lookup_dtype(dtype)
+        orientation = resolve_orientation(order)
         if backend == "suitesparse" and not dtype._is_udt:
             # `Matrix.ss.import_fullr` does not yet handle all cases with UDTs
+            if orientation == "columnwise":
+                return cls.ss.import_fullc(
+                    value, dtype=dtype, nrows=nrows, ncols=ncols, is_iso=True, name=name
+                )
             return cls.ss.import_fullr(
                 value, dtype=dtype, nrows=nrows, ncols=ncols, is_iso=True, name=name
             )
-        rv = cls(dtype, nrows=nrows, ncols=ncols, name=name)
+        rv = cls(dtype, nrows=nrows, ncols=ncols, order=orientation, name=name)
         rv(**opts) << value
         return rv
 
     @classmethod
-    def from_dense(cls, values, missing_value=None, *, dtype=None, name=None, **opts):
+    def from_dense(cls, values, missing_value=None, *, dtype=None, order=None, name=None, **opts):
         """Create a Matrix from a NumPy array or list of lists.
 
         Parameters
@@ -1606,6 +1687,9 @@ class Matrix(BaseType):
         dtype : DataType, optional
             Data type of the Matrix. If not provided, the values will be inspected
             to choose an appropriate dtype.
+        order : {"rowwise", "columnwise"}, optional
+            Storage orientation of the Matrix. The default is
+            ``graphblas.config["matrix_orientation"]``; see :attr:`orientation`.
         name : str, optional
             Name to give the Matrix.
 
@@ -1634,9 +1718,13 @@ class Matrix(BaseType):
         if values.ndim > 2 and dtype.np_type.subdtype is None:
             raise ValueError(f"values array must be 2d to create dense Matrix with dtype {dtype}")
         check_element_shape(values, dtype, 2)
+        orientation = resolve_orientation(order)
         if backend == "suitesparse":
             # Should we try to handle F-contiguous data w/o a copy?
-            rv = cls.ss.import_fullr(values, dtype=dtype, name=name)
+            if orientation == "columnwise":
+                rv = cls.ss.import_fullc(values, dtype=dtype, name=name)
+            else:
+                rv = cls.ss.import_fullr(values, dtype=dtype, name=name)
         else:
             nrows, ncols, *rest = values.shape
             indptr = np.arange(0, nrows * ncols + 1, ncols, dtype=np.uint64)
@@ -1653,6 +1741,8 @@ class Matrix(BaseType):
                 ncols=ncols,
                 name=name,
             )
+            if orientation == "columnwise":
+                set_orientation(rv, orientation)
         if missing_value is not None:
             rv(**opts) << select.valuene(rv, missing_value)
         return rv
@@ -3811,7 +3901,6 @@ class MatrixExpression(BaseExpression):
         expr_repr=None,
         ncols=None,
         nrows=None,
-        order=None,
     ):
         super().__init__(
             method_name,
@@ -3830,10 +3919,27 @@ class MatrixExpression(BaseExpression):
         self._ncols = ncols
         self._nrows = nrows
 
-    def construct_output(self, dtype=None, *, name=None):
+    def construct_output(self, dtype=None, *, order=None, name=None):
         if dtype is None:
             dtype = self.dtype
-        return Matrix(dtype, self._nrows, self._ncols, name=name)
+        return Matrix(dtype, self._nrows, self._ncols, order=self._orientation(order), name=name)
+
+    def _orientation(self, order):
+        """The orientation of a new Matrix computed from this expression."""
+        if order is not None:
+            return parse_order(order)
+        # A custom recipe keeps its function and that function's arguments last
+        args = self.args if self.cfunc_name is not None else self.args[:-2]
+        return resolve_orientation(None, _matrix_inputs(args))
+
+    def _orient_cached(self, value, order):
+        """Give the value autocompute cached the orientation a new Matrix would get."""
+        orientation = self._orientation(order)
+        if orientation is not None and orientation != get_orientation(value):
+            set_orientation(value, orientation)
+
+    def new(self, dtype=None, *, mask=None, order=None, name=None, **opts):
+        return self._new(dtype, mask, name, order=order, **opts)
 
     def __repr__(self):
         from .formatting import format_matrix_expression
@@ -3858,12 +3964,12 @@ class MatrixExpression(BaseExpression):
         return (self._nrows, self._ncols)
 
     @wrapdoc(Matrix.dup)
-    def dup(self, dtype=None, *, clear=False, mask=None, name=None, **opts):
+    def dup(self, dtype=None, *, clear=False, mask=None, order=None, name=None, **opts):
         if dtype is None:
             dtype = self.dtype
         if clear:
-            return Matrix(dtype, self._nrows, self._ncols, name=name)
-        return self._new(dtype, mask, name, **opts)
+            return self.construct_output(dtype, order=order, name=name)
+        return self._new(dtype, mask, name, order=order, **opts)
 
     # Begin auto-generated code: Matrix
     _get_value = automethods._get_value
@@ -3897,6 +4003,7 @@ class MatrixExpression(BaseExpression):
     mxv = wrapdoc(Matrix.mxv)(property(automethods.mxv))
     name = wrapdoc(Matrix.name)(property(automethods.name)).setter(automethods._set_name)
     nvals = wrapdoc(Matrix.nvals)(property(automethods.nvals))
+    orientation = wrapdoc(Matrix.orientation)(property(automethods.orientation))
     power = wrapdoc(Matrix.power)(property(automethods.power))
     reduce_columnwise = wrapdoc(Matrix.reduce_columnwise)(property(automethods.reduce_columnwise))
     reduce_rowwise = wrapdoc(Matrix.reduce_rowwise)(property(automethods.reduce_rowwise))
@@ -3941,11 +4048,10 @@ class MatrixIndexExpr(AmbiguousAssignOrExtract):
     __networkx_backend__ = "graphblas"
     __networkx_plugin__ = "graphblas"
 
-    def __init__(self, parent, resolved_indexes, nrows, ncols, order):
+    def __init__(self, parent, resolved_indexes, nrows, ncols):
         super().__init__(parent, resolved_indexes)
         self._nrows = nrows
         self._ncols = ncols
-        self.ss.orientation = order
 
     @property
     def ncols(self):
@@ -3959,13 +4065,24 @@ class MatrixIndexExpr(AmbiguousAssignOrExtract):
     def shape(self):
         return (self._nrows, self._ncols)
 
+    def new(self, dtype=None, *, mask=None, input_mask=None, order=None, name=None, **opts):
+        """Force extraction of the indexes into a new Matrix.
+
+        dtype, mask and order are the only controllable parameters.
+        """
+        mask = self._extract_mask(mask, input_mask, opts)
+        delayed_extractor = self.parent._prep_for_extract(self.resolved_indexes)
+        return delayed_extractor.new(dtype, mask=mask, order=order, name=name, **opts)
+
     @wrapdoc(Matrix.dup)
-    def dup(self, dtype=None, *, clear=False, mask=None, name=None, **opts):
+    def dup(self, dtype=None, *, clear=False, mask=None, order=None, name=None, **opts):
         if clear:
             if dtype is None:
                 dtype = self.dtype
-            return self.output_type(dtype, *self.shape, name=name)
-        return self.new(dtype, mask=mask, name=name, **opts)
+            return self.output_type(
+                dtype, *self.shape, order=resolve_orientation(order, [self.parent]), name=name
+            )
+        return self.new(dtype, mask=mask, order=order, name=name, **opts)
 
     # Begin auto-generated code: Matrix
     _get_value = automethods._get_value
@@ -3999,6 +4116,7 @@ class MatrixIndexExpr(AmbiguousAssignOrExtract):
     mxv = wrapdoc(Matrix.mxv)(property(automethods.mxv))
     name = wrapdoc(Matrix.name)(property(automethods.name)).setter(automethods._set_name)
     nvals = wrapdoc(Matrix.nvals)(property(automethods.nvals))
+    orientation = wrapdoc(Matrix.orientation)(property(automethods.orientation))
     power = wrapdoc(Matrix.power)(property(automethods.power))
     reduce_columnwise = wrapdoc(Matrix.reduce_columnwise)(property(automethods.reduce_columnwise))
     reduce_rowwise = wrapdoc(Matrix.reduce_rowwise)(property(automethods.reduce_rowwise))
@@ -4059,24 +4177,31 @@ class TransposedMatrix:
 
         return format_matrix_html(self, collapse=collapse)
 
-    def new(self, dtype=None, *, mask=None, name=None, order=None, **opts):
+    def new(self, dtype=None, *, mask=None, order=None, name=None, **opts):
         if dtype is None:
             dtype = self.dtype
-        if order is None:
-            order = self.ss.orientation
-        else:
-            order = get_order(order)
-        output = Matrix(dtype, self._nrows, self._ncols, order, name=name)
+        orientation = resolve_orientation(order, [self])
+        output = Matrix(dtype, self._nrows, self._ncols, order=orientation, name=name)
         output(mask=mask, **opts) << self
         return output
 
     @wrapdoc(Matrix.dup)
-    def dup(self, dtype=None, *, clear=False, mask=None, name=None, **opts):
+    def dup(self, dtype=None, *, clear=False, mask=None, order=None, name=None, **opts):
         if dtype is None:
             dtype = self.dtype
         if clear:
-            return Matrix(dtype, self._nrows, self._ncols, name=name)
-        return self.new(dtype, mask=mask, name=name, **opts)
+            orientation = resolve_orientation(order, [self])
+            return Matrix(dtype, self._nrows, self._ncols, order=orientation, name=name)
+        return self.new(dtype, mask=mask, order=order, name=name, **opts)
+
+    @property
+    def orientation(self):
+        """How the transpose is laid out: the opposite of the Matrix's orientation.
+
+        A rowwise Matrix's transpose reads like a columnwise Matrix. This cannot be set;
+        set the orientation of the Matrix instead.
+        """
+        return "rowwise" if get_orientation(self._matrix) == "columnwise" else "columnwise"
 
     @property
     def T(self):
@@ -4216,6 +4341,12 @@ utils._output_types[Matrix] = Matrix
 utils._output_types[MatrixIndexExpr] = Matrix
 utils._output_types[MatrixExpression] = Matrix
 utils._output_types[TransposedMatrix] = TransposedMatrix
+
+
+def _matrix_inputs(args):
+    """The Matrix and TransposedMatrix arguments, for ``resolve_orientation``."""
+    return [x for x in args if isinstance(x, (Matrix, TransposedMatrix))]
+
 
 # Import infix to import infixmethods, which has side effects
 from . import infix  # noqa: E402, F401 isort:skip
