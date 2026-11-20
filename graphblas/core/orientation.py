@@ -237,13 +237,17 @@ def new_matrix_orientation(nrows, ncols):
 def like(*inputs):
     """Return the orientation for an internal temporary computed from ``inputs``.
 
-    It is the layout of the first input that would vote, with ``A.T`` laid out opposite to
-    A, or None if no input votes. It ignores the config: nobody sees a temporary, so only
-    speed counts, and a result laid out like its input is made without a transpose.
+    It is the layout of the first input that would vote, or None if no input votes. It
+    ignores the config: nobody sees a temporary, so only speed counts, and a result laid
+    out like its input is made without a transpose.
     Inputs that are not Matrix or TransposedMatrix objects are skipped.
     """
     for x in inputs:
         if getattr(x, "ndim", None) == 2 and hasattr(x, "_is_transposed"):
+            # The "effective" rule whatever TRANSPOSED_VOTE says: a temporary made from
+            # A.T is laid out as A.T is (opposite to A), which makes it a copy of A's data,
+            # while A's own orientation would cost a transpose. TRANSPOSED_VOTE weighs what
+            # users see; a temporary is never seen.
             vote = _vote(x, "effective")
             if vote is not None:
                 return vote
