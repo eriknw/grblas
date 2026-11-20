@@ -2030,7 +2030,11 @@ class Matrix(BaseType):
             cols = info["col_indices"]
             values = normalize_values(self, info["values"], dtype, (cols.size,), info["is_iso"])
         else:
-            rows, cols, values = self.to_coo(sort=True)  # sorted by row then col
+            rows, cols, values = self.to_coo(sort=False)
+            ind = np.lexsort((cols, rows))  # sort by rows, then columns
+            rows = rows[ind]
+            cols = cols[ind]
+            values = values[ind]
             compressed_rows, indices = np.unique(rows, return_index=True)
             indptr = np.empty(indices.size + 1, np.uint64)
             indptr[:-1] = indices

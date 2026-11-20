@@ -77,6 +77,28 @@ def test_to_coo_follows_orientation(R):
     np.testing.assert_array_equal(cols, [1, 2, 0, 0])
 
 
+@pytest.mark.parametrize("transpose", [False, True])
+def test_exports_agree(R, C, transpose):
+    """Every export of a columnwise Matrix matches the rowwise one, except in sort order.
+
+    The vanilla backend's ``to_dcsr`` once assumed ``to_coo(sort=True)`` sorts by row.
+    """
+    if transpose:
+        R, C = R.T, C.T
+    for method in ["to_csr", "to_csc", "to_dcsr", "to_dcsc"]:
+        for x, y in zip(getattr(R, method)(), getattr(C, method)(), strict=True):
+            np.testing.assert_array_equal(x, y, err_msg=method)
+    for order in [ROW, COL]:
+        assert R.to_dicts(order) == C.to_dicts(order)
+    np.testing.assert_array_equal(R.to_dense(0), C.to_dense(0))
+    assert set(zip(*R.to_coo(), strict=True)) == set(zip(*C.to_coo(), strict=True))
+    edges_r, values_r = R.to_edgelist()
+    edges_c, values_c = C.to_edgelist()
+    edges_r = set(zip(map(tuple, edges_r), values_r, strict=True))
+    assert edges_r == set(zip(map(tuple, edges_c), values_c, strict=True))
+    assert sorted(R) == sorted(C)
+
+
 def test_transposed_orientation(R, C):
     """``A.T.orientation`` is the opposite of A's, the layout the transpose presents."""
     assert R.T.orientation == COL
