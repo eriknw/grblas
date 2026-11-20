@@ -129,7 +129,14 @@ def _abs_type(dtype):
 def _isclose_recipe(self, other, rel_tol, abs_tol, **opts):
     #  x == y or abs(x - y) <= max(rel_tol * max(abs(x), abs(y)), abs_tol), except that
     #  an infinity is close only to itself
-    isequal = self.ewise_mult(other, binary.eq).new(bool, name="isclose", **opts)
+    if self.ndim == 2:
+        # Matrix temporaries are laid out like the inputs, so they need no transpose
+        from .orientation import like
+
+        layout = {"order": like(self, other)}
+    else:
+        layout = {}
+    isequal = self.ewise_mult(other, binary.eq).new(bool, name="isclose", **layout, **opts)
     if isequal._nvals != self._nvals:
         return False
     if type(isequal) is Vector:
@@ -144,8 +151,8 @@ def _isclose_recipe(self, other, rel_tol, abs_tol, **opts):
     # abs(x) and abs(y), in the type x - y is in below, or in FP64 for a real type:
     # abs wraps at an integer type's minimum
     abs_type = _abs_type(unify(self.dtype, other.dtype))
-    x = self.apply(unary.abs[abs_type]).new(FP64, mask=~isequal.S, **opts)
-    y = other.apply(unary.abs[abs_type]).new(FP64, mask=~isequal.S, **opts)
+    x = self.apply(unary.abs[abs_type]).new(FP64, mask=~isequal.S, **layout, **opts)
+    y = other.apply(unary.abs[abs_type]).new(FP64, mask=~isequal.S, **layout, **opts)
     # max(abs(x), abs(y))
     x(**opts) << x.ewise_mult(y, binary.max)
     max_x_y = x
@@ -165,12 +172,12 @@ def _isclose_recipe(self, other, rel_tol, abs_tol, **opts):
     if unify(self.dtype, other.dtype).np_type.kind in "iu":
         # x - y wraps in an integer type, and the difference may not fit it. It fits
         # UINT64, where max(x, y) and min(x, y) convert modulo 2**64.
-        hi = self.ewise_mult(other, binary.max).new(UINT64, mask=~isequal.S, **opts)
-        lo = self.ewise_mult(other, binary.min).new(UINT64, mask=~isequal.S, **opts)
+        hi = self.ewise_mult(other, binary.max).new(UINT64, mask=~isequal.S, **layout, **opts)
+        lo = self.ewise_mult(other, binary.min).new(UINT64, mask=~isequal.S, **layout, **opts)
         y(~isequal.S, replace=True, **opts) << hi.ewise_mult(lo, binary.minus)
     else:
         # abs before storing in y, whose FP64 would keep only a complex number's real part
-        diff = self.ewise_mult(other, binary.minus).new(mask=~isequal.S, **opts)
+        diff = self.ewise_mult(other, binary.minus).new(mask=~isequal.S, **layout, **opts)
         y(~isequal.S, replace=True, **opts) << diff.apply(unary.abs)
     abs_x_y = y
 

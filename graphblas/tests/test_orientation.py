@@ -331,16 +331,16 @@ def test_mixed_inputs(R, C, monkeypatch):
     assert (C + R).new().orientation == COL
     with gb.config.set(matrix_orientation=ROW):
         assert (C + R).new().orientation == COL
-    # "first" reads one orientation; "default" must read both
+    # "first" reads one orientation; "default" must read both. Count in the resolver alone:
+    # under a Recorder, making the Matrix reads once more.
     calls = []
     get = orient._matrix_get
     monkeypatch.setattr(orient, "_matrix_get", lambda *args: calls.append(1) or get(*args))
-    expr = C + R
-    expr.new()
+    assert orient.resolve_orientation(None, [C, R], (3, 4)) == COL
     assert len(calls) == 1
     monkeypatch.setattr(orient, "MIXED_VOTE", "default")
     calls.clear()
-    expr.new()
+    assert orient.resolve_orientation(None, [C, R], (3, 4)) is None  # the C default
     assert len(calls) == 2
 
 
@@ -421,7 +421,7 @@ def test_views_refuse_orientation():
     assert v.size == 5
     assert v._size == 5
     assert v.nvals == 2
-    s = Scalar.from_value(1)
+    s = Scalar.from_value(1, is_cscalar=False)  # pragma: is_grbscalar (a C scalar copies)
     with pytest.raises(TypeError, match="view of a Scalar"):
         s._as_matrix().orientation = ROW
     assert s.value == 1
