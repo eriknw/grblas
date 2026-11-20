@@ -19,21 +19,21 @@ Example usage:
 
 Common unary operators are:
 
-  - **identity** -- returns the input unchanged
-  - **abs** -- absolute value
-  - **ainv** -- additive inverse (f(x) = -x)
-  - **minv** -- multiplicative inverse (f(x) = 1/x)
-  - **lnot** -- logical not (True -> False)
-  - **bnot** -- binary not (110010 -> 001101)
-  - **one** -- result is always 1.0 (or equivalent for the dtype)
-  - **round** -- floating-point round function
-  - **floor** -- floating-point floor function
-  - **ceil** -- floating-point ceiling function
-  - **sin** -- trigonometric sine function
-  - **cos** -- trigonometric cosine function
-  - **tan** -- trigonometric tangent function
-  - **exp** -- exponential
-  - **log** -- logarithm
+  - **identity**: returns the input unchanged
+  - **abs**: absolute value
+  - **ainv**: additive inverse (f(x) = -x)
+  - **minv**: multiplicative inverse (f(x) = 1/x)
+  - **lnot**: logical not (True -> False)
+  - **bnot**: binary not (110010 -> 001101)
+  - **one**: result is always 1.0 (or equivalent for the dtype)
+  - **round**: floating-point round function
+  - **floor**: floating-point floor function
+  - **ceil**: floating-point ceiling function
+  - **sin**: trigonometric sine function
+  - **cos**: trigonometric cosine function
+  - **tan**: trigonometric tangent function
+  - **exp**: exponential
+  - **log**: logarithm
 
 Unary operators are located in the ``graphblas.unary`` namespace. Additional unary operators
 registered from numpy are located in ``graphblas.unary.numpy``.
@@ -56,32 +56,32 @@ Example usage:
 
 Common binary operators are:
 
-  - **pair** -- result is always 1.0 (or equivalent for the dtype)
-  - **first** -- f(a, b) = a
-  - **second** -- f(a, b) = b
-  - **min** -- min(a, b)
-  - **max** -- max(a, b)
-  - **eq** -- a == b
-  - **ne** -- a != b
-  - **gt** -- a > b
-  - **lt** -- a < b
-  - **ge** -- a >= b
-  - **le** -- a <= b
-  - **plus** -- a + b
-  - **minus** -- a - b
-  - **times** -- a * b
-  - **truediv** -- a / b
-  - **fmod** -- a % b
-  - **pow** -- a ** b
-  - **atan2** -- math.atan2(a, b)
-  - **lor** -- logical or (a | b)
-  - **land** -- logical and (a & b)
-  - **lxor** -- logical xor (a ^ b)
-  - **lxnor** -- logical xnor ~(a ^ b)
-  - **bor** -- binary or
-  - **band** -- binary and
-  - **bxor** -- binary xor
-  - **bxnor** -- binary xnor
+  - **pair**: result is always 1.0 (or equivalent for the dtype)
+  - **first**: f(a, b) = a
+  - **second**: f(a, b) = b
+  - **min**: min(a, b)
+  - **max**: max(a, b)
+  - **eq**: a == b
+  - **ne**: a != b
+  - **gt**: a > b
+  - **lt**: a < b
+  - **ge**: a >= b
+  - **le**: a <= b
+  - **plus**: a + b
+  - **minus**: a - b
+  - **times**: a * b
+  - **truediv**: a / b
+  - **fmod**: a % b
+  - **pow**: a ** b
+  - **atan2**: math.atan2(a, b)
+  - **lor**: logical or (a | b)
+  - **land**: logical and (a & b)
+  - **lxor**: logical xor (a ^ b)
+  - **lxnor**: logical xnor ~(a ^ b)
+  - **bor**: binary or
+  - **band**: binary and
+  - **bxor**: binary xor
+  - **bxnor**: binary xnor
 
 Binary operators are located in the ``graphblas.binary`` namespace. Additional binary operators
 registered from numpy are located in ``graphblas.binary.numpy``.
@@ -107,15 +107,15 @@ Example usage:
 
 Common monoids are:
 
-  - **any** -- return either input
-  - **min** -- min(a, b)
-  - **max** -- max(a, b)
-  - **plus** -- a + b
-  - **times** -- a * b
-  - **land** -- a & b
-  - **lor** -- a | b
-  - **lxor** -- a ^ b
-  - **lxnor** -- ~(a ^ b)
+  - **any**: return either input
+  - **min**: min(a, b)
+  - **max**: max(a, b)
+  - **plus**: a + b
+  - **times**: a * b
+  - **land**: a & b
+  - **lor**: a | b
+  - **lxor**: a ^ b
+  - **lxnor**: ~(a ^ b)
 
 Monoids are located in the ``graphblas.monoid`` namespace. Additional monoids registered from
 numpy are located in ``graphblas.monoid.numpy``.
@@ -149,12 +149,51 @@ Common semirings are:
   - **min_second**
   - **max_first**
   - **max_second**
+  - **plus_first** (sum the left operand's values over the connection pattern)
+  - **plus_second** (sum the right operand's values over the connection pattern)
   - **plus_min**
   - **lor_land**
   - **land_lor**
 
 Semirings are located in the ``graphblas.semiring`` namespace. Additional semirings registered
 from numpy are located in ``graphblas.semiring.numpy``.
+
+The ``first`` and ``second`` semirings
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The ``first`` binary operator returns its left input and ``second`` returns its right input,
+each ignoring the other. Combined with the ``plus`` monoid they give two semirings that read
+the values of only one input during a multiply:
+
+  - ``plus_first``: for ``C << A.mxm(B, semiring.plus_first)``, each ``C[i, k]`` is the sum of
+    ``A[i, j]`` over the ``j`` where both ``A[i, j]`` and ``B[j, k]`` are present. ``B``
+    contributes only its structure; its stored values are never read.
+  - ``plus_second``: the mirror image. Each ``C[i, k]`` sums ``B[j, k]`` over those same ``j``,
+    and ``A`` contributes only its structure.
+
+These are the natural choice when one operand is a boolean or *iso* (single-valued) adjacency
+matrix, where a ``plus_times`` multiply either multiplies by one (a no-op) or rescales every
+term by the same constant. ``first`` and ``second`` skip the product and accumulate one side's
+values directly over the connection pattern. On a 0/1 matrix, ``plus_first`` counts the
+length-two paths between each pair of nodes. ``plus`` has no BOOL form, so for two boolean
+matrices give the semiring an integer type, as in ``A.mxm(A, semiring.plus_first[int])``.
+
+.. code-block:: python
+
+    from graphblas import Matrix, semiring
+
+    # A: 0->1 (10), 0->2 (20);  B: 1->0 (3), 2->0 (7)
+    # A @ B reaches node 0 from node 0 through j = 1 and j = 2.
+    A = Matrix.from_coo([0, 0], [1, 2], [10, 20], nrows=3, ncols=3)
+    B = Matrix.from_coo([1, 2], [0, 0], [3, 7], nrows=3, ncols=3)
+
+    A.mxm(B, semiring.plus_first).new()   # C[0, 0] == 30   (10 + 20, taken from A)
+    A.mxm(B, semiring.plus_second).new()  # C[0, 0] == 10   ( 3 +  7, taken from B)
+    A.mxm(B, semiring.plus_times).new()   # C[0, 0] == 170  (10*3 + 20*7)
+
+The same ``first`` / ``second`` choice pairs with other monoids: ``min_first`` and ``min_second``
+(listed above) carry a value along an edge without combining it, the pattern behind
+label-propagation traversals.
 
 IndexUnary Operators
 --------------------
@@ -187,26 +226,26 @@ Example usage with a thunk parameter:
 
 Defined IndexUnary operators are:
 
-  - **index** -- return the vector index
-  - **rowindex** -- return the matrix row index
-  - **colindex** -- return the matrix column index
-  - **diagindex** -- return the matrix diagonal index (i.e. column - row)
-  - **tril** -- lower triangle matrix (True if column >= row)
-  - **triu** -- upper triangle matrix (True if column <= row)
-  - **diag** -- matrix diagonal (True if row == column)
-  - **offdiag** -- matrix off-diagonal (True if row != column)
-  - **indexle** -- vector index <= thunk
-  - **indexgt** -- vector index > thunk
-  - **rowle** -- matrix row index <= thunk
-  - **rowgt** -- matrix row index > thunk
-  - **colle** -- matrix column index <= thunk
-  - **colgt** -- matrix column index > thunk
-  - **valueeq** -- value == thunk
-  - **valuene** -- value != thunk
-  - **valuelt** -- value < thunk
-  - **valuele** -- value <= thunk
-  - **valuegt** -- value > thunk
-  - **valuege** -- value >= thunk
+  - **index**: return the vector index
+  - **rowindex**: return the matrix row index
+  - **colindex**: return the matrix column index
+  - **diagindex**: return the matrix diagonal index (i.e. column - row)
+  - **tril**: lower triangle matrix (True if column >= row)
+  - **triu**: upper triangle matrix (True if column <= row)
+  - **diag**: matrix diagonal (True if row == column)
+  - **offdiag**: matrix off-diagonal (True if row != column)
+  - **indexle**: vector index <= thunk
+  - **indexgt**: vector index > thunk
+  - **rowle**: matrix row index <= thunk
+  - **rowgt**: matrix row index > thunk
+  - **colle**: matrix column index <= thunk
+  - **colgt**: matrix column index > thunk
+  - **valueeq**: value == thunk
+  - **valuene**: value != thunk
+  - **valuelt**: value < thunk
+  - **valuele**: value <= thunk
+  - **valuegt**: value > thunk
+  - **valuege**: value >= thunk
 
 IndexUnary operators are located in two places.
 
@@ -220,6 +259,37 @@ IndexUnary operators are located in two places.
     Only the IndexUnary operators which return a boolean are contained in this namespace
     (i.e. all except rowindex, colindex, and diagindex). Calling the operators in the
     select namespace will perform a ``select`` operation.
+
+IndexBinary Operators
+---------------------
+
+IndexBinary operators are the two-input analogue of IndexUnary operators. The function
+receives both values, the indices of *each* value, and a parameter, ``theta``:
+``f(x, ix, jx, y, iy, jy, theta) -> z``, where ``ix, jx`` are the row and column of ``x``
+and ``iy, jy`` are those of ``y``.
+
+There are no built-in IndexBinary operators; all are user-defined. Binding a ``theta``
+value to an IndexBinaryOp produces a BinaryOp, which works element-wise and as the
+multiplier of a Semiring. :ref:`udf_indexbinary` says where it works and how it is typed.
+
+Example usage:
+
+.. code-block:: python
+
+    def discounted_sum(x, ix, jx, y, iy, jy, theta):
+        return (x + y) * theta
+
+    gb.indexbinary.register_new("discounted_sum", discounted_sum)
+
+    binop = gb.indexbinary.discounted_sum(0.5)   # bind theta
+    C << A.ewise_mult(B, binop)
+
+    # For mxm, wrap in a Semiring
+    sr = gb.semiring.register_anonymous(gb.monoid.plus, binop)
+    D << A.mxm(B, sr)
+
+IndexBinary operators are located in the ``graphblas.indexbinary`` namespace.
+They require SuiteSparse:GraphBLAS 9.4 or newer.
 
 Aggregators
 -----------
@@ -298,7 +368,7 @@ This facilitates writing more succinct code such as:
 
     cur_min(accum=op.min) << op.min_plus(A @ B).reduce_rowwise(op.min)
 
-In the case of name conflicts (ex. binary.min and monoid.min), only one will exist in the the
+In the case of name conflicts (ex. binary.min and monoid.min), only one will exist in the
 ``graphblas.op`` namespace. However, almost all functions which require a specific kind of
 operator have a mechanism to convert from an identically named operator of a different type.
 
@@ -314,12 +384,14 @@ each symbol. Each is detailed below.
 The following objects will be used to demonstrate the behavior.
 
 .. csv-table:: Vector v
+    :class: matrix
     :header: 0,1,2,3,4,5
 
     1.0,,2.0,3.5,,9.0
 
 
 .. csv-table:: Vector w
+    :class: matrix
     :header: 0,1,2,3,4,5
 
     7.0,5.2,,3.0,,2.5
@@ -343,6 +415,7 @@ Addition performs an element-wise union between collections, adding overlapping 
     v + w
 
 .. csv-table::
+    :class: matrix
     :header: 0,1,2,3,4,5
 
     8.0,5.2,2.0,6.5,,11.5
@@ -358,6 +431,7 @@ and negating any standalone elements from the right-hand object.
     v - w
 
 .. csv-table::
+    :class: matrix
     :header: 0,1,2,3,4,5
 
     -6.0,-5.2,2.0,0.5,,6.5
@@ -373,6 +447,7 @@ overlapping elements.
     v * w
 
 .. csv-table::
+    :class: matrix
     :header: 0,1,2,3,4,5
 
     7.0,,,10.5,,22.5
@@ -392,6 +467,7 @@ elements and always results in a floating-point dtype.
     v / w
 
 .. csv-table::
+    :class: matrix
     :header: 0,1,2,3,4,5
 
     0.142857,,,1.166667,,3.6
@@ -407,6 +483,7 @@ Dividing by zero with floor division will raise a ``ZeroDivisionError``.
     v // w
 
 .. csv-table::
+    :class: matrix
     :header: 0,1,2,3,4,5
 
     0.0,,,1.0,,3.0
@@ -422,6 +499,7 @@ of dividing overlapping elements.
     v % w
 
 .. csv-table::
+    :class: matrix
     :header: 0,1,2,3,4,5
 
     1.0,,,0.5,,1.5
@@ -437,6 +515,7 @@ the power of y for overlapping elements.
     v**w
 
 .. csv-table::
+    :class: matrix
     :header: 0,1,2,3,4,5
 
     1.0,,,42.875,,243.0
@@ -455,6 +534,7 @@ rather than ``all(A == B)``
     v > w
 
 .. csv-table::
+    :class: matrix
     :header: 0,1,2,3,4,5
 
     False,,,True,,True
@@ -464,6 +544,7 @@ rather than ``all(A == B)``
     v == w
 
 .. csv-table::
+    :class: matrix
     :header: 0,1,2,3,4,5
 
     False,,,False,,False

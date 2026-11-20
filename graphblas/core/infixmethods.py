@@ -2,7 +2,8 @@ from .. import binary, unary
 from ..dtypes import BOOL
 from .infix import MatrixInfixExpr, ScalarInfixExpr, VectorInfixExpr
 from .matrix import Matrix, MatrixExpression, MatrixIndexExpr, TransposedMatrix
-from .scalar import Scalar, ScalarExpression, ScalarIndexExpr
+from .scalar import Scalar, ScalarExpression, ScalarIndexExpr, _literal_scalar
+from .udt import _ewise_add_casts_udt, _plus_zero
 from .utils import output_type
 from .vector import Vector, VectorExpression, VectorIndexExpr
 
@@ -14,6 +15,16 @@ def call_op(self, other, op, *, outer=False, union=False):
     if type1 in types:
         if type2 in types:
             if outer:
+                if _ewise_add_casts_udt(self, other, op):
+                    # ewise_add copies an entry present in only one input into
+                    # the result type, which GraphBLAS cannot do for a UDT
+                    # (``ewise_add`` itself raises). So infix takes the union, with
+                    # each operand's zero for a missing value, as ``-`` uses 0. The
+                    # zero is false for lor and lxor, and plus adds it without
+                    # changing any value (see _plus_zero).
+                    return self.ewise_union(
+                        other, op, _plus_zero(self.dtype), _plus_zero(other.dtype)
+                    )
                 return self.ewise_add(other, op)
             if union:
                 return self.ewise_union(other, op, False, False)
@@ -21,18 +32,16 @@ def call_op(self, other, op, *, outer=False, union=False):
         return op(self, other)
     if type2 in types:
         return op(self, other)
-    # Scalars
+    # Scalars. A literal on the left stays there: `1 - s` is minus(1, s), typed as
+    # `binary.minus(1 & s)` is, since rminus may not exist for s's dtype (a UDT).
+    if type1 is not Scalar:
+        method = "ewise_add" if outer else "ewise_union" if union else "ewise_mult"
+        self = _literal_scalar(other, self, op, within=method, argname="left")
     if outer:
-        if type1 is Scalar:
-            return self.ewise_add(other, op)
-        return other.ewise_add(self, op.commutes_to)
+        return self.ewise_add(other, op)
     if union:
-        if type1 is Scalar:
-            return self.ewise_union(other, op, False, False)
-        return other.ewise_union(self, op.commutes_to, False, False)
-    if type1 is Scalar:
-        return self.ewise_mult(other, op)
-    return other.ewise_mult(self, op.commutes_to)
+        return self.ewise_union(other, op, False, False)
+    return self.ewise_mult(other, op)
 
 
 def __divmod__(self, other):
@@ -65,7 +74,7 @@ def __xor__(self, other):
     if expr.dtype != BOOL:
         raise TypeError(
             f"The __xor__ infix operator, `x ^ y`, is not supported for {expr.dtype.name} dtype."
-            "  It is only supported for BOOL dtype (and it uses ewise_add--the union)."
+            "  It is only supported for BOOL dtype (and it uses ewise_add, the union)."
         )
     return expr
 
@@ -75,7 +84,7 @@ def __rxor__(self, other):
     if expr.dtype != BOOL:
         raise TypeError(
             f"The __xor__ infix operator, `x ^ y`, is not supported for {expr.dtype.name} dtype."
-            "  It is only supported for BOOL dtype (and it uses ewise_add--the union)."
+            "  It is only supported for BOOL dtype (and it uses ewise_add, the union)."
         )
     return expr
 
@@ -92,7 +101,7 @@ def __ixor__(self, other):
     elif other.dtype != BOOL:
         raise TypeError(
             f"The __ixor__ infix operator, `x ^= y`, is not supported for {other.dtype.name} "
-            "dtype.  It is only supported for BOOL dtype (and it uses ewise_add--the union)."
+            "dtype.  It is only supported for BOOL dtype (and it uses ewise_add, the union)."
         )
     else:
         self(binary.lxor) << other
@@ -111,13 +120,13 @@ def __ior__(self, other):
         if expr.dtype != BOOL:
             raise TypeError(
                 f"The __ior__ infix operator, `x |= y`, is not supported for {expr.dtype.name} "
-                "dtype.  It is only supported for BOOL dtype (and it uses ewise_add--the union)."
+                "dtype.  It is only supported for BOOL dtype (and it uses ewise_add, the union)."
             )
         self << expr
     elif other.dtype != BOOL:
         raise TypeError(
             f"The __ior__ infix operator, `x |= y`, is not supported for {other.dtype.name} "
-            "dtype.  It is only supported for BOOL dtype (and it uses ewise_add--the union)."
+            "dtype.  It is only supported for BOOL dtype (and it uses ewise_add, the union)."
         )
     else:
         self(binary.lor) << other
@@ -129,7 +138,7 @@ def __iand__(self, other):
     if expr.dtype != BOOL:
         raise TypeError(
             f"The __iand__ infix operator, `x &= y`, is not supported for {expr.dtype.name} dtype."
-            "  It is only supported for BOOL dtype (and it uses ewise_mult--the intersection)."
+            "  It is only supported for BOOL dtype (and it uses ewise_mult, the intersection)."
         )
     self << expr
     return self

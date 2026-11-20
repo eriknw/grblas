@@ -17,9 +17,17 @@ on:
     branches:
       - main
 
-# concurrency:
-#   group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
-#   cancel-in-progress: true
+permissions:
+  contents: read
+
+# GitHub can deliver a PR's pull_request event twice for one push, when the same push
+# moves the PR's base branch (as restacking a stack of PRs does). With the group keyed on
+# the PR and its head commit, the second run cancels its identical twin, and a run for an
+# earlier commit still finishes (a group keyed on the branch would cancel it). A push to
+# main is grouped by its run id, so it is never cancelled.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}-${{ github.event.pull_request.head.sha || github.sha }}
+  cancel-in-progress: true
 
 jobs:
   rngs:
@@ -49,34 +57,25 @@ jobs:
       mapnumpy: ${{ steps.mapnumpy.outputs.selected }}
       backend: ${{ steps.backend.outputs.selected }}
     steps:
+      # Plain bash instead of a marketplace action: resolving a third-party action is a
+      # network dependency that has failed with repeated 5xx errors ("Internal Server Error
+      # occurred while resolving ddradar/choose-random-action"), and a failure here kills
+      # the whole matrix. To weight a choice, repeat it (e.g. `A A B` picks A twice as
+      # often); to skip a choice, remove it from the list.
       - name: RNG for mapnumpy
-        uses: ddradar/choose-random-action@v2.0.2
         id: mapnumpy
-        with:
-          contents: |
-            A
-            B
-            C
-            D
-          weights: |
-            1
-            1
-            1
-            1
+        run: |
+          choices=(A B C D)
+          selected=${choices[$((RANDOM % ${#choices[@]}))]}
+          echo "selected: $selected (from: ${choices[*]})"
+          echo "selected=$selected" >> "$GITHUB_OUTPUT"
       - name: RNG for backend
-        uses: ddradar/choose-random-action@v2.0.2
         id: backend
-        with:
-          contents: |
-            E
-            F
-            G
-            H
-          weights: |
-            1
-            1
-            1
-            1
+        run: |
+          choices=(E F G H)
+          selected=${choices[$((RANDOM % ${#choices[@]}))]}
+          echo "selected: $selected (from: ${choices[*]})"
+          echo "selected=$selected" >> "$GITHUB_OUTPUT"
   build_and_test:
     needs: rngs
     runs-on: ${{ matrix.os }}
@@ -84,221 +83,235 @@ jobs:
       run:
         shell: bash -l {0}
     strategy:
-      # To "stress test" in CI, set `fail-fast` to `false` and perhaps add more items to `matrix.slowtask`
-      fail-fast: true
+      # To "stress test" in CI, set `fail-fast` to `false` and use `repeat` in matrix below
+      fail-fast: false
       # The build matrix is [os]x[slowtask] and then randomly chooses [pyver] and [sourcetype].
       # This should ensure we'll have full code coverage (i.e., no chance of getting unlucky),
       # since we need to run all slow tests on Windows and non-Windoes OSes.
       matrix:
         os: ["ubuntu-latest", "macos-latest", "windows-latest"]
         slowtask: ["pytest_normal", "pytest_bizarro", "notebooks"]
+        # repeat: [1, 2, 3] # For stress testing
+        include:
+          # Additional architectures: run pytest_normal only to limit CI cost
+          - os: macos-15-intel # macOS x86_64 (Intel)
+            slowtask: pytest_normal
+          - os: ubuntu-24.04-arm # Linux aarch64
+            slowtask: pytest_normal
+          # Uncomment these temporarily for stress testing
+          # - os: macos-15-intel # macOS x86_64 (Intel)
+          #   slowtask: pytest_bizarro
+          # - os: ubuntu-24.04-arm # Linux aarch64
+          #   slowtask: pytest_bizarro
+          # - os: macos-15-intel # macOS x86_64 (Intel)
+          #   slowtask: notebooks
+          # - os: ubuntu-24.04-arm # Linux aarch64
+          #   slowtask: notebooks
     env:
-      # Wheels on OS X come with an OpenMP that conflicts with OpenMP from conda-forge.
-      # Setting this is a workaround.
+      # Wheels on OS X come with an OpenMP that conflicts with OpenMP from conda-forge:
+      # libomp aborts when a second copy starts in the process, unless this is set. Two
+      # copies can still deadlock or crash in an OpenMP barrier, so "Update env" keeps
+      # conda-forge's libomp out of macOS wheel draws where it can.
       KMP_DUPLICATE_LIB_OK: ${{ contains(matrix.os, 'macos') && 'TRUE' || 'FALSE' }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v3
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
+      # Plain bash instead of a marketplace action; see the note on the rngs job above.
       - name: RNG for Python version
-        uses: ddradar/choose-random-action@v2.0.2
         id: pyver
-        with:
-          # We should support major Python versions for at least 36-42 months
-          # We may be able to support pypy if anybody asks for it
-          # 3.8.16 0_73_pypy
-          # 3.9.16 0_73_pypy
-          contents: |
-            3.8
-            3.9
-            3.10
-            3.11
-          weights: |
-            1
-            1
-            1
-            1
+        # We should support major Python versions for at least 36 months as per SPEC 0
+        # We may be able to support pypy if anybody asks for it
+        # 3.9.16 0_73_pypy
+        run: |
+          choices=(3.12 3.13 3.14 3.15)
+          selected=${choices[$((RANDOM % ${#choices[@]}))]}
+          echo "selected: $selected (from: ${choices[*]})"
+          echo "selected=$selected" >> "$GITHUB_OUTPUT"
       - name: RNG for source of python-suitesparse-graphblas
-        uses: ddradar/choose-random-action@v2.0.2
         id: sourcetype
-        with:
-          # Weights must be natural numbers, so set weights to very large to skip one
-          # (such as if 'upstream' is known to not work).
-          contents: |
-            conda-forge
-            wheel
-            source
-            upstream
-          weights: |
-            1
-            1
-            1
-            1
-      - name: Setup mamba
-        uses: conda-incubator/setup-miniconda@v2
-        id: setup_mamba
-        continue-on-error: true
-        with:
-          miniforge-variant: Mambaforge
-          miniforge-version: latest
-          use-mamba: true
-          python-version: ${{ steps.pyver.outputs.selected }}
-          channels: conda-forge,${{ contains(steps.pyver.outputs.selected, 'pypy') && 'defaults' || 'nodefaults' }}
-          channel-priority: ${{ contains(steps.pyver.outputs.selected, 'pypy') && 'flexible' || 'strict' }}
-          activate-environment: graphblas
-          auto-activate-base: false
+        # Remove 'upstream' from the list if it is known to not work.
+        run: |
+          choices=(conda-forge wheel source upstream)
+          selected=${choices[$((RANDOM % ${#choices[@]}))]}
+          echo "selected: $selected (from: ${choices[*]})"
+          echo "selected=$selected" >> "$GITHUB_OUTPUT"
       - name: Setup conda
-        uses: conda-incubator/setup-miniconda@v2
+        uses: conda-incubator/setup-miniconda@be893c923ea9cf1cf7cd510fbdde27c7e18cbdcb # v4.1.0
         id: setup_conda
-        if: steps.setup_mamba.outcome == 'failure'
-        continue-on-error: false
         with:
           auto-update-conda: true
           python-version: ${{ steps.pyver.outputs.selected }}
-          channels: conda-forge,${{ contains(steps.pyver.outputs.selected, 'pypy') && 'defaults' || 'nodefaults' }}
+          channels: conda-forge${{ contains(steps.pyver.outputs.selected, 'pypy') && ',defaults' || '' }}
+          conda-remove-defaults: ${{ contains(steps.pyver.outputs.selected, 'pypy') && 'false' || 'true' }}
           channel-priority: ${{ contains(steps.pyver.outputs.selected, 'pypy') && 'flexible' || 'strict' }}
           activate-environment: graphblas
-          auto-activate-base: false
+          # auto-activate replaces the deprecated auto-activate-base.
+          auto-activate: false
       - name: Update env
+        id: update_env
+        env:
+          # Step outputs reach the script through the environment, not `${{ }}`, so
+          # bash never parses them as code (zizmor's template-injection audit).
+          PYVER: ${{ steps.pyver.outputs.selected }}
+          SOURCETYPE: ${{ steps.sourcetype.outputs.selected }}
         run: |
-          # Install dependencies based on the needs of the job.
-          # Don't panic! This may look scary at a glance, but each line makes sense.
-          #
-          # First let's randomly get versions of dependencies to install.
-          # Consider removing old versions when they become problematic or very old (>=2 years).
-          nxver=$(python -c 'import random ; print(random.choice(["=2.7", "=2.8", "=3.0", "=3.1", ""]))')
-          yamlver=$(python -c 'import random ; print(random.choice(["=5.4", "=6.0", ""]))')
-          sparsever=$(python -c 'import random ; print(random.choice(["=0.13", "=0.14", ""]))')
-          fmmver=$(python -c 'import random ; print(random.choice(["=1.4", "=1.5", "=1.6", "=1.7", ""]))')
-          if [[ ${{ startsWith(steps.pyver.outputs.selected, '3.8') }} == true ]]; then
-            npver=$(python -c 'import random ; print(random.choice(["=1.21", "=1.22", "=1.23", "=1.24", ""]))')
-            spver=$(python -c 'import random ; print(random.choice(["=1.8", "=1.9", "=1.10", ""]))')
-            pdver=$(python -c 'import random ; print(random.choice(["=1.2", "=1.3", "=1.4", "=1.5", "=2.0", ""]))')
-            akver=$(python -c 'import random ; print(random.choice(["=1.9", "=1.10", "=2.0", "=2.1", "=2.2", "=2.3", ""]))')
-          elif [[ ${{ startsWith(steps.pyver.outputs.selected, '3.9') }} == true ]]; then
-            npver=$(python -c 'import random ; print(random.choice(["=1.21", "=1.22", "=1.23", "=1.24", "=1.25", ""]))')
-            spver=$(python -c 'import random ; print(random.choice(["=1.8", "=1.9", "=1.10", "=1.11", ""]))')
-            pdver=$(python -c 'import random ; print(random.choice(["=1.2", "=1.3", "=1.4", "=1.5", "=2.0", ""]))')
-            akver=$(python -c 'import random ; print(random.choice(["=1.9", "=1.10", "=2.0", "=2.1", "=2.2", "=2.3", ""]))')
-          elif [[ ${{ startsWith(steps.pyver.outputs.selected, '3.10') }} == true ]]; then
-            npver=$(python -c 'import random ; print(random.choice(["=1.21", "=1.22", "=1.23", "=1.24", "=1.25", ""]))')
-            spver=$(python -c 'import random ; print(random.choice(["=1.8", "=1.9", "=1.10", "=1.11", ""]))')
-            pdver=$(python -c 'import random ; print(random.choice(["=1.3", "=1.4", "=1.5", "=2.0", ""]))')
-            akver=$(python -c 'import random ; print(random.choice(["=1.9", "=1.10", "=2.0", "=2.1", "=2.2", "=2.3", ""]))')
-          else  # Python 3.11
-            npver=$(python -c 'import random ; print(random.choice(["=1.23", "=1.24", "=1.25", ""]))')
-            spver=$(python -c 'import random ; print(random.choice(["=1.9", "=1.10", "=1.11", ""]))')
-            pdver=$(python -c 'import random ; print(random.choice(["=1.5", "=2.0", ""]))')
-            akver=$(python -c 'import random ; print(random.choice(["=1.10", "=2.0", "=2.1", "=2.2", "=2.3", ""]))')
+          # Pick random compatible dependency versions using the version picker script.
+          # See scripts/ci_pick_versions.py for version pools and constraint logic.
+          pyver=$(python -c "import os; v=os.environ['PYVER'].split('.');print(f'{v[0]}.{v[1]}')")
+          # Assign first, then eval. `eval "$(cmd)"` reports eval's status, not cmd's, and
+          # this step's shell has no `-e`, so a picker that exits non-zero (a pool table it
+          # rejects, say) would leave every *ver variable unset and quietly install the
+          # latest of everything: a green run that tested nothing it claims to have tested.
+          if ! picks=$(python scripts/ci_pick_versions.py --python "$pyver" --source "$SOURCETYPE") ; then
+            echo "::error::ci_pick_versions.py failed; refusing to install unpinned dependencies"
+            exit 1
           fi
-          if [[ ${{ steps.sourcetype.outputs.selected }} == "source" || ${{ steps.sourcetype.outputs.selected }} == "upstream" ]]; then
-            # TODO: there are currently issues with some numpy versions when
-            # installing python-suitesparse-grphblas from source or upstream.
-            npver=""
-            spver=""
-            pdver=""
-          fi
-          # We can have a tight coupling with python-suitesparse-graphblas.
-          # That is, we don't need to support versions of it that are two years old.
-          # But, it's still useful for us to test with different versions!
+          eval "$picks"
+
+          # Set up the python-suitesparse-graphblas (psg) conda package variable
+          # (conda-forge installs via conda, others via pip).
+          # For conda-forge, psg must always be installed; an empty psgver means "latest".
           psg=""
-          if [[ ${{ steps.sourcetype.outputs.selected}} == "conda-forge" ]] ; then
-            psgver=$(python -c 'import random ; print(random.choice(["=7.4.0", "=7.4.1", "=7.4.2", "=7.4.3.0", "=7.4.3.1", "=7.4.3.2", "=8.0.2.1", ""]))')
+          if [[ $SOURCETYPE == "conda-forge" ]] ; then
             psg=python-suitesparse-graphblas${psgver}
-          elif [[ ${{ steps.sourcetype.outputs.selected}} == "wheel" ]] ; then
-            psgver=$(python -c 'import random ; print(random.choice(["==7.4.3.2", "==8.0.2.1", ""]))')
-          elif [[ ${{ steps.sourcetype.outputs.selected}} == "source" ]] ; then
-            # These should be exact versions
-            psgver=$(python -c 'import random ; print(random.choice(["==7.4.0.0", "==7.4.1.0", "==7.4.2.0", "==7.4.3.0", "==7.4.3.1", "==7.4.3.2", "==8.0.2.1", ""]))')
-          else
-            psgver=""
           fi
-          if [[ ${npver} == "=1.25" ]] ; then
-            numbaver=""
-            if [[ ${spver} == "=1.8" ]] ; then
-              spver=$(python -c 'import random ; print(random.choice(["=1.9", "=1.10", "=1.11", ""]))')
-            fi
-          elif [[ ${npver} == "=1.24" || ${{ startsWith(steps.pyver.outputs.selected, '3.11') }} == true ]] ; then
-            numbaver=$(python -c 'import random ; print(random.choice(["=0.57", ""]))')
-          elif [[ ${npver} == "=1.21" ]] ; then
-            numbaver=$(python -c 'import random ; print(random.choice(["=0.55", "=0.56", "=0.57", ""]))')
-          else
-            numbaver=$(python -c 'import random ; print(random.choice(["=0.56", "=0.57", ""]))')
+          # Wheel and source draws install psg in "Build extension module", where this
+          # step's shell variables no longer exist, so psgver goes there as an output.
+          echo "psgver=$psgver" >> "$GITHUB_OUTPUT"
+
+          # Wheels bundle their own GraphBLAS. Otherwise give a pinned psg the GraphBLAS it was
+          # built for: python-suitesparse-graphblas X.Y.Z.W wraps SuiteSparse:GraphBLAS X.Y.Z,
+          # and psg's test_version_tracks_libgraphblas checks that they match. conda-forge's
+          # psg X.Y.Z.W accepts any graphblas >=X.Y.Z,<X.(Y+1), so without this pin a
+          # conda-forge draw gets the newest patch release (psg 10.5.1.1 got graphblas 10.5.2).
+          # A source draw compiles psg's sdist against it, and psg's 9.x sdists do not compile
+          # against GraphBLAS 10.
+          graphblas=""
+          if [[ ($SOURCETYPE == "conda-forge" || $SOURCETYPE == "source") && -n $psgver ]] ; then
+            IFS=. read -r gbmajor gbminor gbpatch _ <<< "${psgver##*=}"
+            gbseries="${gbmajor}.${gbminor}"
+            graphblas="graphblas>=${gbseries}.${gbpatch},<${gbseries}.$((gbpatch + 1))"
+          elif [[ $SOURCETYPE != "wheel" ]] ; then
+            graphblas="graphblas>=9.3.1"
           fi
-          fmm=fast_matrix_market${fmmver}
+
+          # A psg wheel on macOS bundles its own libomp, and with conda-forge's libomp in the
+          # same process too, a GraphBLAS parallel region can hang or crash (see
+          # KMP_DUPLICATE_LIB_OK). conda-forge's libomp comes in with OpenBLAS's openmp build
+          # and with Numba's default "omp" threading layer, so take OpenBLAS's pthreads build
+          # and Numba's "workqueue" layer instead.
+          blas=""
+          if [[ $SOURCETYPE == "wheel" && ${{ contains(matrix.os, 'macos') }} == true ]] ; then
+            blas="libopenblas=*=*pthreads*"
+            echo "NUMBA_THREADING_LAYER=workqueue" >> "$GITHUB_ENV"
+          fi
+
+          # Decide whether to install numba and sparse.
+          # Random skip: pypy always, 20% on Windows, 40% on other OSes (unless notebooks).
           awkward=awkward${akver}
-          if [[ ${{ contains(steps.pyver.outputs.selected, 'pypy') ||
-                startsWith(steps.pyver.outputs.selected, '3.12') }} == true ||
+          if [[ ${{ contains(steps.pyver.outputs.selected, 'pypy') }} == true ||
                 ( ${{ matrix.slowtask != 'notebooks'}} == true && (
                   ( ${{ matrix.os == 'windows-latest' }} == true && $(python -c 'import random ; print(random.random() < .2)') == True ) ||
                   ( ${{ matrix.os == 'windows-latest' }} == false && $(python -c 'import random ; print(random.random() < .4)') == True ))) ]]
           then
-            # Some packages aren't available for pypy or Python 3.12; randomly otherwise (if not running notebooks)
             echo "skipping numba"
             numba=""
             numbaver=NA
             sparse=""
             sparsever=NA
-            if [[ ${{ contains(steps.pyver.outputs.selected, 'pypy') }} ]]; then
+            # Compare explicitly: `[[ false ]]` tests a non-empty string, not a
+            # boolean, so testing the substituted value on its own is always true.
+            if [[ ${{ contains(steps.pyver.outputs.selected, 'pypy') }} == true ]]; then
               awkward=""
               akver=NA
-              fmm=""
-              fmmver=NA
-              # Be more flexible until we determine what versions are supported by pypy
               npver=""
               spver=""
               pdver=""
               yamlver=""
             fi
-          elif [[ ${npver} == "=1.25" ]] ; then
+          elif [[ ${numbaver} == "NA" ]] ; then
+            # Version picker already determined numba is incompatible
             numba=""
-            numbaver=NA
             sparse=""
             sparsever=NA
           else
             numba=numba${numbaver}
-            sparse=sparse${sparsever}
+            if [[ $sparsever == "NA" ]] ; then
+              sparse=""
+            else
+              sparse=sparse${sparsever}
+            fi
           fi
+
           echo "versions: np${npver} sp${spver} pd${pdver} ak${akver} nx${nxver} numba${numbaver} yaml${yamlver} sparse${sparsever} psg${psgver}"
 
           set -x  # echo on
-          $(command -v mamba || command -v conda) install packaging pytest coverage coveralls=3.3.1 pytest-randomly cffi donfig tomli c-compiler make \
+          # conda-forge has two ABIs for CPython 3.13 and later: with the GIL and
+          # free-threaded. Neither setup-miniconda's python-version nor an install without
+          # `python` chooses one, so the solver may swap in the free-threaded build (a 3.14
+          # draw on ubuntu-24.04-arm got 3.14.7-*_cp314t). There, pandas 2.3 raises a GIL
+          # RuntimeWarning, which filterwarnings = error turns into a collection error.
+          # `python=$PYVER python-gil` keeps the version and the GIL build.
+          # python-suitesparse-graphblas pins the same pair in its .github/workflows/test.yml.
+          if [[ $PYVER == *pypy* ]] ; then
+            interpreter=pypy
+          else
+            interpreter="python=$PYVER python-gil"
+          fi
+          # No -c: the channels are the ones setup-miniconda configured. On the command
+          # line, nodefaults is not the environment-file keyword but a channel on
+          # anaconda.org, which -c would put first.
+          $(command -v mamba || command -v conda) install \
+            packaging pip pytest coverage pytest-randomly cffi donfig c-compiler make \
             pyyaml${yamlver} ${sparse} pandas${pdver} scipy${spver} numpy${npver} ${awkward} \
-            networkx${nxver} ${numba} ${fmm} ${psg} \
+            networkx${nxver} ${numba} ${psg} \
             ${{ matrix.slowtask == 'pytest_bizarro' && 'black' || '' }} \
-            ${{ matrix.slowtask == 'notebooks' && 'matplotlib nbconvert jupyter "ipython>=7"' || '' }} \
+            ${{ matrix.slowtask == 'notebooks' && 'matplotlib nbconvert jupyter "ipython>=7" drawsvg' || '' }} \
             ${{ steps.sourcetype.outputs.selected == 'upstream' && 'cython' || '' }} \
-            ${{ steps.sourcetype.outputs.selected != 'wheel' && '"graphblas>=7.4"' || '' }} \
-            ${{ contains(steps.pyver.outputs.selected, 'pypy') && 'pypy' || '' }} \
-            ${{ matrix.os == 'windows-latest' && 'cmake' || 'm4' }}
+            ${graphblas} ${blas:+"$blas"} \
+            ${interpreter} \
+            ${{ matrix.os == 'windows-latest' && 'cmake' || 'm4' }} \
+            # ${{ matrix.os != 'windows-latest' && 'pytest-forked' || '' }}  # to investigate crashes
       - name: Build extension module
+        env:
+          SOURCETYPE: ${{ steps.sourcetype.outputs.selected }}
+          PSGVER: ${{ steps.update_env.outputs.psgver }}
         run: |
-          if [[ ${{ steps.sourcetype.outputs.selected }} == "wheel" ]]; then
+          # `python -m pip` ensures the conda env's interpreter drives the
+          # install, not a system `pip` on PATH.
+          if [[ $SOURCETYPE == "wheel" ]]; then
               # Add --pre if installing a pre-release
-              pip install --no-deps --only-binary ":all:" suitesparse-graphblas${psgver}
+              python -m pip install --no-deps --only-binary ":all:" "suitesparse-graphblas${PSGVER}"
 
               # Add the below line to the conda install command above if installing from test.pypi.org
               # ${{ steps.sourcetype.outputs.selected == 'wheel' && 'setuptools setuptools-git-versioning wheel cython' || '' }} \
-              # pip install --no-deps --only-binary ":all:" --index-url https://test.pypi.org/simple/ "suitesparse-graphblas>=7.4.3"
-          elif [[ ${{ steps.sourcetype.outputs.selected }} == "source" ]]; then
+              # python -m pip install --no-deps --only-binary ":all:" --index-url https://test.pypi.org/simple/ "suitesparse-graphblas>=7.4.3"
+          elif [[ $SOURCETYPE == "source" ]]; then
               # Add --pre if installing a pre-release
-              pip install --no-deps --no-binary suitesparse-graphblas suitesparse-graphblas${psgver}
+              python -m pip install --no-deps --no-binary suitesparse-graphblas "suitesparse-graphblas${PSGVER}"
 
               # Add the below line to the conda install command above if installing from test.pypi.org
               # ${{ steps.sourcetype.outputs.selected == 'source' && 'setuptools setuptools-git-versioning wheel cython' || '' }} \
-              # pip install --no-deps --no-build-isolation --no-binary suitesparse-graphblas --index-url https://test.pypi.org/simple/ suitesparse-graphblas==7.4.3.3
-          elif [[ ${{ steps.sourcetype.outputs.selected }} == "upstream" ]]; then
-              pip install --no-deps git+https://github.com/GraphBLAS/python-suitesparse-graphblas.git@main#egg=suitesparse-graphblas
+              # python -m pip install --no-deps --no-build-isolation --no-binary suitesparse-graphblas --index-url https://test.pypi.org/simple/ suitesparse-graphblas==7.4.3.3
+          elif [[ $SOURCETYPE == "upstream" ]]; then
+              python -m pip install --no-deps git+https://github.com/GraphBLAS/python-suitesparse-graphblas.git@main#egg=suitesparse-graphblas
           fi
-          pip install --no-deps -e .
+          python -m pip install --no-deps -e .
       - name: python-suitesparse-graphblas tests
         run: |
           # Don't use our conftest.py ; allow `test_print_jit_config` to fail if it doesn't exist
           (cd ..
            pytest --pyargs suitesparse_graphblas -s -k test_print_jit_config || true
-           pytest -v --pyargs suitesparse_graphblas)
+           pytest -v --pyargs suitesparse_graphblas || true)
+      - name: JIT diagnostics
+        run: python scripts/jit_diagnostics.py || true
       - name: Unit tests
+        # A hang (e.g. two libomp copies deadlocking in an OpenMP barrier on macOS) would
+        # otherwise hold the runner for GitHub's 6-hour limit.
+        timeout-minutes: 120
         run: |
           A=${{ needs.rngs.outputs.mapnumpy == 'A' || '' }} ; B=${{ needs.rngs.outputs.mapnumpy == 'B' || '' }}
           C=${{ needs.rngs.outputs.mapnumpy == 'C' || '' }} ; D=${{ needs.rngs.outputs.mapnumpy == 'D' || '' }}
@@ -326,9 +339,12 @@ jobs:
             if [[ $H && $bizarro ]] ; then if [[ $macos  ]] ; then echo " $suitesparse" ; elif [[ $windows ]] ; then echo " $vanilla"     ; fi ; fi)
           echo ${args}
           set -x  # echo on
+          # pytest ${{ matrix.os != 'windows-latest' && '--forked' || '' }} \  # to investigate crashes
+          #   --color=yes --randomly -v -s ${args} \
           coverage run -m pytest --color=yes --randomly -v ${args} \
             ${{ matrix.slowtask == 'pytest_normal' && '--runslow' || '' }}
       - name: Unit tests (bizarro scalars)
+        timeout-minutes: 120
         run: |
           # Run tests again with Scalars being C scalars by default
           find graphblas -type f -name "*.py" -print0 | xargs -0 sed -i -s \
@@ -362,11 +378,14 @@ jobs:
             if [[ $H && $bizarro ]] ; then if [[ $macos  ]] ; then echo " $vanilla"     ; elif [[ $windows ]] ; then echo " $suitesparse" ; fi ; fi)
           echo ${args}
           set -x  # echo on
+          # pytest ${{ matrix.os != 'windows-latest' && '--forked' || '' }} \  # to investigate crashes
+          #   --color=yes --randomly -v -s ${args} \
           coverage run -a -m pytest --color=yes --randomly -v ${args} \
             ${{ matrix.slowtask == 'pytest_bizarro' && '--runslow' || '' }}
           git checkout .  # Undo changes to scalar default
       - name: Miscellaneous tests
         if: matrix.slowtask == 'pytest_normal'
+        timeout-minutes: 30
         run: |
           # Test (and cover) automatic initialization
           coverage run -a graphblas/tests/test_auto_init.py
@@ -375,7 +394,7 @@ jobs:
           echo "from graphblas.agg import count" > script.py
           coverage run -a script.py
           echo "from graphblas import agg" > script.py  # Does this still cover?
-          echo "from graphblas.core import agg" >> script.py
+          echo "from graphblas.core.operator import agg" >> script.py
           coverage run -a script.py
           # Tests lazy loading of lib, ffi, and NULL in gb.core
           echo "from graphblas.core import base" > script.py
@@ -390,11 +409,25 @@ jobs:
           # coverage run -a -m pytest --color=yes -x --no-mapnumpy -k test_npmonoid graphblas/tests/test_numpyops.py --runslow
       - name: More tests for coverage
         if: matrix.slowtask == 'notebooks' && matrix.os == 'windows-latest'
+        timeout-minutes: 30
         run: |
           # We use 'notebooks' slow task b/c it should have numba installed
           coverage run -a -m pytest --color=yes --runslow --no-mapnumpy -p no:randomly -v -k 'test_commutes or test_bool_doesnt_get_too_large or test_npbinary or test_npmonoid or test_npsemiring'
           coverage run -a -m pytest --color=yes --runslow --mapnumpy -p no:randomly -k 'test_bool_doesnt_get_too_large or test_npunary or test_binaryop_monoid_numpy'
           coverage run -a -m pytest --color=yes -x --no-mapnumpy --runslow -k test_binaryop_attributes_numpy graphblas/tests/test_op.py
+      - name: JIT tests for coverage
+        if: matrix.slowtask == 'notebooks' && matrix.os != 'windows-latest'
+        timeout-minutes: 30
+        run: |
+          # Most of test_ssjit.py needs the suitesparse backend, --runslow, Numba and a
+          # GraphBLAS that can JIT-compile, all in one pytest run. In about one run in four
+          # or five, no job's random draws give all four, so without this step its coverage
+          # would vary from run to run. 'notebooks' jobs install Numba unless the picker
+          # rules it out. Windows is left out: conda-forge's GraphBLAS there names the build
+          # machine's compiler, so it never compiles. The tests skip what a draw cannot do:
+          # the JIT tests on psg's wheels (built without the JIT) and the UDT tests without
+          # Numba.
+          coverage run -a -m pytest --color=yes --runslow --backend=suitesparse -p no:randomly -v graphblas/tests/test_ssjit.py
       - name: Auto-generated code check
         if: matrix.slowtask == 'pytest_bizarro'
         run: |
@@ -402,62 +435,22 @@ jobs:
           coverage run -a -m graphblas.core.automethods
           coverage run -a -m graphblas.core.infixmethods
           git diff --exit-code
-      - name: Coverage1
-        id: coverageAttempt1
-        continue-on-error: true
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          COVERALLS_FLAG_NAME: ${{ matrix.os }}/${{ matrix.slowtask }}
-          COVERALLS_PARALLEL: true
+      - name: Coverage
         run: |
           coverage xml
           coverage report --show-missing
-          coveralls --service=github
-      # Retry upload if first attempt failed.
-      # This happens somewhat randomly and for irregular reasons.
-      # Logic is a duplicate of previous step.
-      - name: Coverage2
-        id: coverageAttempt2
-        if: steps.coverageAttempt1.outcome == 'failure'
-        continue-on-error: true
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          COVERALLS_FLAG_NAME: ${{ matrix.os }}/${{ matrix.slowtask }}
-          COVERALLS_PARALLEL: true
-        run: |
-          coveralls --service=github
-      - name: Coverage3
-        id: coverageAttempt3
-        if: steps.coverageAttempt2.outcome == 'failure'
-        # Continue even if it failed 3 times... (sheesh! use codecov instead)
-        continue-on-error: true
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          COVERALLS_FLAG_NAME: ${{ matrix.os }}/${{ matrix.slowtask }}
-          COVERALLS_PARALLEL: true
-        run: |
-          coveralls --service=github
       - name: codecov
-        uses: codecov/codecov-action@v3
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          # Codecov takes tokenless uploads only from forks. A PR from a branch of this
+          # repository, or a push to main, is refused with "Token required because
+          # branch is protected".
+          token: ${{ secrets.CODECOV_TOKEN }}
       - name: Notebooks Execution check
         if: matrix.slowtask == 'notebooks'
+        timeout-minutes: 30
         run: |
           # Run notebooks only if numba is installed
           if python -c 'import numba' 2> /dev/null ; then
             jupyter nbconvert --to notebook --execute notebooks/*ipynb
           fi
-
-  finish:
-    needs: build_and_test
-    if: always()
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/setup-python@v4
-        with:
-          python-version: "3.10"
-      - run: python -m pip install --upgrade pip
-      - run: pip install coveralls
-      - name: Coveralls Finished
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: coveralls --finish

@@ -6,15 +6,36 @@ from .. import backend, binary, config, monoid
 from ..dtypes import _INDEX, FP64, _index_dtypes, lookup_dtype, unify
 from ..exceptions import EmptyObject, check_status
 from . import _has_numba, _supports_udfs, automethods, ffi, lib, utils
-from .base import BaseExpression, BaseType, call
+from .base import BaseExpression, BaseType, _is_recording, call
 from .expr import AmbiguousAssignOrExtract
+from .literals import (
+    _SINGLE_PRECISION,
+    _check_literal_fits,
+    _check_scalar_fits,
+    _literal_operand,
+    _literal_store_dtype,
+    _literal_type,
+)
 from .operator import get_typed_op
+from .operator.binary import _isclose
+from .udt import (
+    _element_bytes,
+    _element_shapes_differ,
+    _element_value,
+    _ewise_add_needs_cast,
+    _get_udt_info,
+    _has_half_leaf,
+    _is_lifted_op,
+    _literal_shape_differs,
+    _scalar_ewise_add_converted,
+    _udt_eq_without_numba,
+)
 from .utils import _Pointer, output_type, wrapdoc
 
 if _supports_udfs:
     from ..binary import isclose
 else:
-    from .operator.binary import _isclose as isclose
+    isclose = _isclose
 
 ffi_new = ffi.new
 
@@ -30,12 +51,12 @@ def _scalar_index(name):
     return self
 
 
-def _s_union_s(updater, left, right, left_default, right_default, op, dtype):
+def _s_union_s(updater, left, right, left_default, right_default, op):
     opts = updater.opts
-    new_left = left.dup(dtype, clear=True)
+    new_left = left.dup(op.type, clear=True)
     new_left(**opts) << binary.second(right, left_default)
     new_left(**opts) << binary.first(left | new_left)
-    new_right = right.dup(dtype, clear=True)
+    new_right = right.dup(op.type2, clear=True)
     new_right(**opts) << binary.second(left, right_default)
     new_right(**opts) << binary.first(right | new_right)
     updater << op(new_left & new_right)
@@ -53,6 +74,7 @@ class Scalar(BaseType):
         with a proper GrB_Scalar object.
     name : str, optional
         Name to give the Scalar. This will be displayed in the ``__repr__``.
+
     """
 
     __slots__ = "_empty", "_is_cscalar"
@@ -130,13 +152,18 @@ class Scalar(BaseType):
     def __eq__(self, other):
         """Check equality.
 
-        Equality comparison uses :meth:`isequal`. Use that directly for finer control of
-        what is considered equal.
+        Compares with ``binary.eq``, as ``==`` on a Vector or Matrix does, but
+        returns a bool. Elements of array UDTs broadcast: an ``INT8[3]`` Scalar of
+        ``[1, 1, 1]`` equals ``1``. Two empty Scalars are equal, and ``s == None``
+        checks whether ``s`` is empty. :meth:`isequal` is stricter. Without Numba,
+        UDT values are compared with numpy, with the same result.
         """
-        return self.isequal(other)
+        return _scalar_eq(self, other, "__eq__")
+
+    __hash__ = None
 
     def __ne__(self, other):
-        return not self.isequal(other)
+        return not _scalar_eq(self, other, "__ne__")
 
     def __bool__(self):
         """Truthiness check.
@@ -164,7 +191,7 @@ class Scalar(BaseType):
             return self.__int__
         raise AttributeError("Scalar object only has `__index__` for integral dtypes")
 
-    def __array__(self, dtype=None):
+    def __array__(self, dtype=None, *, copy=None):
         if dtype is None:
             dtype = self.dtype.np_type
         return np.array(self.value, dtype=dtype)
@@ -177,7 +204,7 @@ class Scalar(BaseType):
             size = ffi_new("size_t*")
             check_status(lib.GxB_Scalar_memoryUsage(size, self.gb_obj[0]), self)
             return base + size[0]
-        raise TypeError("Unable to get size of GrB_Scalar with backend: {backend}")
+        raise TypeError(f"Unable to get size of GrB_Scalar with backend: {backend}")
 
     def isequal(self, other, *, check_dtype=False):
         """Check for exact equality (including whether the value is missing).
@@ -186,22 +213,35 @@ class Scalar(BaseType):
         ----------
         other : Scalar
             Scalar to compare against
-        check_dtypes : bool, default=False
+        check_dtype : bool, default=False
             If True, also checks that dtypes match
 
         Returns
         -------
         bool
 
+        Notes
+        -----
+        Elements of array UDTs must have the same shape, as in ``np.array_equal``,
+        except that leading axes of length 1 are ignored; ``==`` broadcasts instead.
+
         See Also
         --------
         :meth:`isclose` : For equality check of floating point dtypes
+
         """
         if type(other) is not Scalar:
             if other is None:
                 return self._is_empty
+            dtype = None
+            if self.dtype._is_udt:
+                # A literal is compared as given, as ``==`` types it, not converted
+                # into the UDT (0.5 would become 0 in an int field), and an array
+                # literal must have the element's shape, as in np.array_equal.
+                if _literal_shape_differs(self.dtype, other):
+                    return False
+                dtype = _literal_type(self.dtype, other, exact=True) or self.dtype
             try:
-                dtype = self.dtype if self.dtype._is_udt else None
                 other = Scalar.from_value(other, dtype, is_cscalar=None, name="s_isequal")
             except TypeError:
                 other = self._expect_type(
@@ -214,6 +254,8 @@ class Scalar(BaseType):
             # Don't check dtype if we had to infer dtype of `other`
             check_dtype = False
         if check_dtype and self.dtype != other.dtype:
+            return False
+        if _element_shapes_differ(self.dtype, other.dtype):
             return False
         if self._is_empty:
             return other._is_empty
@@ -229,7 +271,8 @@ class Scalar(BaseType):
     def isclose(self, other, *, rel_tol=1e-7, abs_tol=0.0, check_dtype=False):
         """Check for approximate equality (including whether the value is missing).
 
-        Equivalent to: ``abs(a-b) <= max(rel_tol * max(abs(a), abs(b)), abs_tol)``.
+        Equivalent to: ``abs(a-b) <= max(rel_tol * max(abs(a), abs(b)), abs_tol)``,
+        except that, as in ``math.isclose``, an infinity is close only to itself.
 
         Parameters
         ----------
@@ -245,7 +288,13 @@ class Scalar(BaseType):
         Returns
         -------
         bool
+
         """
+        if self.dtype._is_udt:
+            raise TypeError(
+                f"Scalar.isclose is not defined for user-defined types (got {self.dtype.name!r}); "
+                "use isequal for exact comparison."
+            )
         if type(other) is not Scalar:
             if other is None:
                 return self._is_empty
@@ -270,8 +319,9 @@ class Scalar(BaseType):
         # We can't yet call a UDF on a scalar as part of the spec, so let's do it ourselves
         isclose_func = isclose(rel_tol, abs_tol)
         if not _has_numba:
-            # Check if types are compatible
-            get_typed_op(
+            # Check if types are compatible, and compare in the type they unify to, as
+            # with Numba (INT64 with UINT64 is in FP64). Python ints do not wrap in x - y.
+            eq = get_typed_op(
                 binary.eq,
                 self.dtype,
                 other.dtype,
@@ -279,7 +329,9 @@ class Scalar(BaseType):
                 is_right_scalar=True,
                 kind="binary",
             )
-            return isclose_func(self.value, other.value)
+            x = eq.type.np_type.type(self.value).item()
+            y = eq.type2.np_type.type(other.value).item()
+            return isclose_func(x, y)
         isclose_func = get_typed_op(
             isclose_func,
             self.dtype,
@@ -288,7 +340,11 @@ class Scalar(BaseType):
             is_right_scalar=True,
             kind="binary",
         )
-        return isclose_func._numba_func(self.value, other.value)
+        # Pass the values in the op's input types, as ewise_mult does; Numba types a
+        # Python int as int64, which a UINT64 value need not fit
+        x = isclose_func.type.np_type.type(self.value)
+        y = isclose_func.type2.np_type.type(other.value)
+        return isclose_func._numba_func(x, y)
 
     def clear(self):
         """In-place operation which clears the value in the Scalar.
@@ -339,13 +395,10 @@ class Scalar(BaseType):
         else:
             scalar = Scalar(self.dtype, is_cscalar=True, name="s_temp")
             dtype_name = "UDT" if is_udt else self.dtype.name
-            call(f"GrB_Scalar_extractElement_{dtype_name}", [_Pointer(scalar), self])
+            out = _Pointer(scalar, exc_arg=self)
+            call(f"GrB_Scalar_extractElement_{dtype_name}", [out, self])
         if is_udt:
-            np_type = self.dtype.np_type
-            rv = np.array(ffi.buffer(scalar.gb_obj[0 : np_type.itemsize]))
-            if np_type.subdtype is None:
-                return rv.view(np_type)[0]
-            return rv.view(np_type.subdtype[0]).reshape(np_type.subdtype[1])
+            return _element_value(self.dtype, scalar.gb_obj)
         return scalar.gb_obj[0]
 
     @value.setter
@@ -356,16 +409,7 @@ class Scalar(BaseType):
             if output_type(val) is Scalar:
                 val = val.value  # raise below if wrong type (as determined by cffi)
             if self.dtype._is_udt:
-                np_type = self.dtype.np_type
-                if np_type.subdtype is None:
-                    arr = np.empty(1, dtype=np_type)
-                    if isinstance(val, dict) and np_type.names is not None:
-                        val = _dict_to_record(np_type, val)
-                else:
-                    arr = np.empty(np_type.subdtype[1], dtype=np_type.subdtype[0])
-                arr[:] = val
-                self.gb_obj[0 : self.dtype.np_type.itemsize] = arr.view(np.uint8)
-                # self.gb_obj[0:self.dtype.np_type.itemsize] = bytes(val)
+                self.gb_obj[0 : self.dtype.np_type.itemsize] = _element_bytes(self.dtype, val)
             else:
                 self.gb_obj[0] = val
             self._empty = False
@@ -374,7 +418,7 @@ class Scalar(BaseType):
                 val = _Pointer(_as_scalar(val, self.dtype, is_cscalar=True))
                 dtype_name = "UDT"
             else:
-                val = _as_scalar(val, is_cscalar=True)
+                val = _as_scalar(val, _literal_store_dtype(self.dtype, val), is_cscalar=True)
                 dtype_name = val.dtype.name
             call(f"GrB_Scalar_setElement_{dtype_name}", [self, val])
 
@@ -387,7 +431,7 @@ class Scalar(BaseType):
         if self._is_cscalar:
             return 0 if self._empty else 1
         scalar = _scalar_index("s_nvals")
-        call("GrB_Scalar_nvals", [_Pointer(scalar), self])
+        call("GrB_Scalar_nvals", [_Pointer(scalar, exc_arg=self), self])
         return scalar.gb_obj[0]
 
     @property
@@ -428,6 +472,7 @@ class Scalar(BaseType):
         Returns
         -------
         Scalar
+
         """
         if is_cscalar is None:
             is_cscalar = self._is_cscalar
@@ -451,7 +496,11 @@ class Scalar(BaseType):
         else:
             new_scalar = Scalar(dtype, is_cscalar=is_cscalar, name=name)
             if not clear and not self._is_empty:
-                if new_scalar.is_cscalar and not new_scalar.dtype._is_udt:
+                if self.dtype._is_udt:
+                    # Cast as storing it would (``udt._store_cast_op``), not as numpy
+                    # does; a UDT does not cast to a built-in dtype at all.
+                    new_scalar << self
+                elif new_scalar.is_cscalar and not new_scalar.dtype._is_udt:
                     # Cast value so we don't raise given explicit dup with dtype
                     new_scalar.value = new_scalar.dtype.np_type.type(self.value)
                 else:
@@ -473,6 +522,7 @@ class Scalar(BaseType):
         Use wait to force completion of the Scalar.
 
         Has no effect in `blocking mode <../user_guide/init.html#graphblas-modes>`__.
+
         """
         how = how.lower()
         if how == "materialize":
@@ -496,6 +546,7 @@ class Scalar(BaseType):
         Returns
         -------
         Python scalar
+
         """
         return default if self._is_empty else self.value
 
@@ -519,6 +570,7 @@ class Scalar(BaseType):
         Returns
         -------
         Scalar
+
         """
         typ = output_type(value)
         if dtype is None:
@@ -628,23 +680,33 @@ class Scalar(BaseType):
 
             # Functional syntax
             c << monoid.max(a | b)
+
         """
+        return self._ewise_add(other, op)
+
+    def _ewise_add(self, other, op=monoid.plus, is_infix=False):
         method_name = "ewise_add"
+        if is_infix:
+            from .infix import ScalarEwiseAddExpr
+
+            # This is a little different than how we handle ewise_add for Vector and
+            # Matrix where we are super-careful to handle dtypes well to support UDTs.
+            # For Scalar, we're going to let dtypes in expressions resolve themselves.
+            # Scalars are more challenging, because they may be literal scalars.
+            # Also, we have not yet resolved `op` here, so errors may be different.
+            if isinstance(self, ScalarEwiseAddExpr):
+                self = op(self).new()
+            if isinstance(other, ScalarEwiseAddExpr):
+                other = op(other).new()
+            if output_type(self) is not Scalar:  # A literal on the left, as in `op(1 | s)`
+                self = _literal_scalar(other, self, op, within=method_name, argname="left")
+
         if type(other) is not Scalar:
-            dtype = self.dtype if self.dtype._is_udt else None
-            try:
-                other = Scalar.from_value(other, dtype, is_cscalar=False, name="")
-            except TypeError:
-                other = self._expect_type(
-                    other,
-                    Scalar,
-                    within=method_name,
-                    keyword_name="other",
-                    extra_message="Literal scalars also accepted.",
-                    op=op,
-                )
+            other = _literal_scalar(self, other, op, within=method_name, keyword_name="other")
         op = get_typed_op(op, self.dtype, other.dtype, kind="binary")
         self._expect_op(op, ("BinaryOp", "Monoid"), within=method_name, argname="op")
+        if _ewise_add_needs_cast(op, self.dtype, other.dtype):
+            self, other, op = _scalar_ewise_add_converted(self, other, op)
         return ScalarExpression(
             method_name,
             f"GrB_Vector_eWiseAdd_{op.opclass}",
@@ -682,24 +744,33 @@ class Scalar(BaseType):
 
             # Functional syntax
             c << binary.gt(a & b)
+
         """
+        return self._ewise_mult(other, op)
+
+    def _ewise_mult(self, other, op=binary.times, is_infix=False):
         method_name = "ewise_mult"
+        given = other
+        if is_infix:
+            from .infix import ScalarEwiseMultExpr
+
+            # This is a little different than how we handle ewise_mult for Vector and
+            # Matrix where we are super-careful to handle dtypes well to support UDTs.
+            # For Scalar, we're going to let dtypes in expressions resolve themselves.
+            # Scalars are more challenging, because they may be literal scalars.
+            # Also, we have not yet resolved `op` here, so errors may be different.
+            if isinstance(self, ScalarEwiseMultExpr):
+                self = op(self).new()
+            if isinstance(other, ScalarEwiseMultExpr):
+                other = op(other).new()
+            if output_type(self) is not Scalar:  # A literal on the left, as in `op(1 & s)`
+                self = _literal_scalar(other, self, op, within=method_name, argname="left")
+
         if type(other) is not Scalar:
-            dtype = self.dtype if self.dtype._is_udt else None
-            try:
-                other = Scalar.from_value(other, dtype, is_cscalar=False, name="")
-            except TypeError:
-                other = self._expect_type(
-                    other,
-                    Scalar,
-                    within=method_name,
-                    keyword_name="other",
-                    extra_message="Literal scalars also accepted.",
-                    op=op,
-                )
+            other = _literal_scalar(self, other, op, within=method_name, keyword_name="other")
         op = get_typed_op(op, self.dtype, other.dtype, kind="binary")
         self._expect_op(op, ("BinaryOp", "Monoid"), within=method_name, argname="op")
-        return ScalarExpression(
+        expr = ScalarExpression(
             method_name,
             f"GrB_Vector_eWiseMult_{op.opclass}",
             [self._as_vector(), other._as_vector()],
@@ -707,6 +778,9 @@ class Scalar(BaseType):
             is_cscalar=False,
             scalar_as_vector=True,
         )
+        if output_type(given) is not Scalar:
+            expr._right_literal = given  # for select; see BaseExpression.__init__
+        return expr
 
     def ewise_union(self, other, op, left_default, right_default):
         """Perform element-wise computation on the union of sparse values,
@@ -740,56 +814,52 @@ class Scalar(BaseType):
 
             # Functional syntax
             c << binary.div(a | b, left_default=1, right_default=1)
+
         """
+        return self._ewise_union(other, op, left_default, right_default)
+
+    def _ewise_union(self, other, op, left_default, right_default, is_infix=False):
         method_name = "ewise_union"
-        dtype = self.dtype if self.dtype._is_udt else None
+        if is_infix:
+            from .infix import ScalarEwiseAddExpr
+
+            # This is a little different than how we handle ewise_union for Vector and
+            # Matrix where we are super-careful to handle dtypes well to support UDTs.
+            # For Scalar, we're going to let dtypes in expressions resolve themselves.
+            # Scalars are more challenging, because they may be literal scalars.
+            # Also, we have not yet resolved `op` here, so errors may be different.
+            if isinstance(self, ScalarEwiseAddExpr):
+                self = op(self, left_default=left_default, right_default=right_default).new()
+            if isinstance(other, ScalarEwiseAddExpr):
+                other = op(other, left_default=left_default, right_default=right_default).new()
+            if output_type(self) is not Scalar:  # A literal on the left, as in `op(1 | s)`
+                self = _literal_scalar(other, self, op, within=method_name, argname="left")
+
+        right_dtype = self.dtype
+        dtype = right_dtype if right_dtype._is_udt else None
         if type(other) is not Scalar:
-            try:
-                other = Scalar.from_value(other, dtype, is_cscalar=False, name="")
-            except TypeError:
-                other = self._expect_type(
-                    other,
-                    Scalar,
-                    within=method_name,
-                    keyword_name="other",
-                    extra_message="Literal scalars also accepted.",
-                    op=op,
-                )
-        if type(left_default) is not Scalar:
-            try:
-                left = Scalar.from_value(
-                    left_default, dtype, is_cscalar=False, name=""  # pragma: is_grbscalar
-                )
-            except TypeError:
-                left = self._expect_type(
-                    left_default,
-                    Scalar,
-                    within=method_name,
-                    keyword_name="left_default",
-                    extra_message="Literal scalars also accepted.",
-                    op=op,
-                )
+            other = _literal_scalar(self, other, op, within=method_name, keyword_name="other")
         else:
-            left = _as_scalar(left_default, dtype, is_cscalar=False)  # pragma: is_grbscalar
-        if type(right_default) is not Scalar:
-            try:
-                right = Scalar.from_value(
-                    right_default, dtype, is_cscalar=False, name=""  # pragma: is_grbscalar
-                )
-            except TypeError:
-                right = self._expect_type(
-                    right_default,
-                    Scalar,
-                    within=method_name,
-                    keyword_name="right_default",
-                    extra_message="Literal scalars also accepted.",
-                    op=op,
-                )
+            # A typed Scalar keeps its dtype with a lifted op, as it does for
+            # Vector.ewise_union: ``s8 - sf`` is float, not ``sf`` cut to int8.
+            if dtype is not None and other.dtype != dtype and _is_lifted_op(op):
+                dtype = None
+            _check_scalar_fits(dtype, other)
+            other = _as_scalar(other, dtype, is_cscalar=False)  # pragma: is_grbscalar
+
+        temp_op = get_typed_op(op, self.dtype, other.dtype, kind="binary")
+
+        left = _union_default(self, left_default, temp_op.type, op, "left_default")
+        right = _union_default(self, right_default, temp_op.type2, op, "right_default")
+
+        op1 = get_typed_op(op, self.dtype, right.dtype, kind="binary")
+        op2 = get_typed_op(op, left.dtype, other.dtype, kind="binary")
+        if op1 is not op2:
+            left_dtype = unify(op1.type, op2.type, is_right_scalar=True)
+            right_dtype = unify(op1.type2, op2.type2, is_left_scalar=True)
+            op = get_typed_op(op, left_dtype, right_dtype, kind="binary")
         else:
-            right = _as_scalar(right_default, dtype, is_cscalar=False)  # pragma: is_grbscalar
-        defaults_dtype = unify(left.dtype, right.dtype)
-        args_dtype = unify(self.dtype, other.dtype)
-        op = get_typed_op(op, defaults_dtype, args_dtype, kind="binary")
+            op = op1
         self._expect_op(op, ("BinaryOp", "Monoid"), within=method_name, argname="op")
         if op.opclass == "Monoid":
             op = op.binaryop
@@ -805,11 +875,10 @@ class Scalar(BaseType):
                 scalar_as_vector=True,
             )
         else:
-            dtype = unify(defaults_dtype, args_dtype)
             expr = ScalarExpression(
                 method_name,
                 None,
-                [self, left, other, right, _s_union_s, (self, other, left, right, op, dtype)],
+                [self, left, other, right, _s_union_s, (self, other, left, right, op)],
                 op=op,
                 expr_repr=expr_repr,
                 is_cscalar=False,
@@ -854,9 +923,10 @@ class Scalar(BaseType):
 
             # Functional syntax
             b << op.abs(a)
+
         """
         expr = self._as_vector().apply(op, right, left=left)
-        return ScalarExpression(
+        rv = ScalarExpression(
             expr.method_name,
             expr.cfunc_name,
             expr.args,
@@ -866,6 +936,8 @@ class Scalar(BaseType):
             is_cscalar=False,
             scalar_as_vector=True,
         )
+        rv._right_literal = expr._right_literal
+        return rv
 
     def select(self, op, thunk=None):
         expr = self._as_vector().select(op, thunk)
@@ -927,6 +999,7 @@ class ScalarExpression(BaseExpression):
 
     is_cscalar = Scalar.is_cscalar
     is_grbscalar = Scalar.is_grbscalar
+    __hash__ = None
 
     # Begin auto-generated code: Scalar
     _get_value = automethods._get_value
@@ -987,7 +1060,35 @@ class ScalarIndexExpr(AmbiguousAssignOrExtract):
     def new(self, dtype=None, *, is_cscalar=None, name=None, **opts):
         if is_cscalar is None:
             is_cscalar = False
-        return self.parent._extract_element(
+        parent = self.parent
+        # Fast path for the default ``expr.new()``: GrB_*_extractElement_Scalar into a
+        # new GrB_Scalar, called directly rather than through ``call``. Not for a dtype,
+        # a C scalar, opts, a UDT, or while a Recorder records the call. A missing
+        # element gives an empty Scalar, as in _extract_element.
+        if (
+            dtype is None
+            and not is_cscalar
+            and not opts
+            and not parent.dtype._is_udt
+            and not _is_recording()
+        ):
+            indices = self.resolved_indexes.indices
+            result = Scalar(parent.dtype, is_cscalar=False, name=name)  # pragma: is_grbscalar
+            if len(indices) == 1:
+                err_code = lib.GrB_Vector_extractElement_Scalar(
+                    result.gb_obj[0], parent.gb_obj[0], indices[0].index._carg
+                )
+            else:
+                rowidx, colidx = indices
+                if parent._is_transposed:
+                    rowidx, colidx = colidx, rowidx
+                err_code = lib.GrB_Matrix_extractElement_Scalar(
+                    result.gb_obj[0], parent.gb_obj[0], rowidx.index._carg, colidx.index._carg
+                )
+            if err_code:
+                check_status(err_code, [result])
+            return result
+        return parent._extract_element(
             self.resolved_indexes, dtype, opts, is_cscalar=is_cscalar, name=name
         )
 
@@ -999,8 +1100,22 @@ class ScalarIndexExpr(AmbiguousAssignOrExtract):
             return Scalar(dtype, is_cscalar=is_cscalar, name=name)
         return self.new(dtype, is_cscalar=is_cscalar, name=name, **opts)
 
+    def _extract_fast(self):
+        """Resolve a value read (``.value``, ``float(...)``, ...) with one extract.
+
+        It extracts into a C scalar, without the GrB_Scalar that ``.new()`` makes.
+        A UDT, whose value ``Scalar.value`` converts with numpy, and an active
+        Recorder, which must see the same calls as ``.new()`` makes, take ``.new()``.
+        ``automethods._get_value`` calls this for ``_fast_scalar_attrs``.
+        """
+        parent = self.parent
+        if parent.dtype._is_udt or _is_recording():
+            return self.new()
+        return parent._extract_element(self.resolved_indexes, None, {}, is_cscalar=True)
+
     is_cscalar = Scalar.is_cscalar
     is_grbscalar = Scalar.is_grbscalar
+    __hash__ = None
 
     # Begin auto-generated code: Scalar
     _get_value = automethods._get_value
@@ -1051,6 +1166,63 @@ class ScalarIndexExpr(AmbiguousAssignOrExtract):
     # End auto-generated code: Scalar
 
 
+def _scalar_eq(scalar, other, within):
+    """Return ``scalar == other`` as a bool, by ``binary.eq`` (see ``Scalar.__eq__``).
+
+    ``within`` is the method an error names, ``__eq__`` or ``__ne__``.
+    """
+    if other is None:
+        return scalar._is_empty
+    if type(other) is not Scalar and output_type(other) is Scalar:
+        other = other.new(name="s_eq_other")  # an expression, such as ``-s`` or ``v[0]``
+    if type(other) is Scalar and (scalar._is_empty or other._is_empty):
+        return scalar._is_empty and other._is_empty
+    if scalar._is_empty:
+        return False
+    if not scalar.dtype._is_udt:
+        # For built-in dtypes, compare the two values in the type ``eq`` is typed
+        # for, which is what it computes, without a GraphBLAS call: ``s == 0``
+        # takes about a quarter of the time.
+        if type(other) is Scalar:
+            other_dtype, value = other.dtype, other.value
+        else:
+            value, other_dtype = _literal_operand(scalar.dtype, other, binary.eq)
+        if other_dtype is not None and not other_dtype._is_udt:
+            if other_dtype is not scalar.dtype:
+                other_dtype = get_typed_op(binary.eq, scalar.dtype, other_dtype).type
+            convert = other_dtype.np_type.type
+            if other_dtype.np_type in _SINGLE_PRECISION:
+                # 1e300 as FP32 is infinity, and _literal_operand has
+                # warned at the caller's line, so numpy need not warn again.
+                with np.errstate(over="ignore"):
+                    return (convert(scalar.value) == convert(value)).item()
+            return (convert(scalar.value) == convert(value)).item()
+    udts = [scalar.dtype, other.dtype] if type(other) is Scalar else [scalar.dtype]
+    udts = [dtype for dtype in udts if dtype._is_udt]
+    if udts and (
+        not _has_numba
+        or any(_get_udt_info(dtype) is None or _has_half_leaf(dtype.np_type) for dtype in udts)
+    ):
+        # binary.eq needs Numba. A UDT that is neither a record nor an array (bytes,
+        # float16) holds one value, which numpy compares as binary.eq does, with no
+        # GraphBLAS call; and numpy compares float16, which Numba cannot.
+        return _udt_eq_without_numba(scalar, other)
+    if type(other) is not Scalar:
+        # As ewise_mult converts it, but an error names the method the user called.
+        value, dtype = _literal_operand(scalar.dtype, other, binary.eq)
+        try:
+            other = Scalar.from_value(value, dtype, is_cscalar=False, name="s_eq_other")
+        except TypeError:
+            other = scalar._expect_type(
+                other,
+                Scalar,
+                within=within,
+                argname="other",
+                extra_message="Literal scalars also accepted.",
+            )
+    return bool(scalar.ewise_mult(other, binary.eq).new(name="s_eq").value)
+
+
 def _as_scalar(scalar, dtype=None, *, is_cscalar):
     if type(scalar) is not Scalar:
         return Scalar.from_value(scalar, dtype, is_cscalar=is_cscalar, name="")
@@ -1059,16 +1231,63 @@ def _as_scalar(scalar, dtype=None, *, is_cscalar):
     return scalar
 
 
-def _dict_to_record(np_type, d):
-    """Converts e.g. ``{"x": 1, "y": 2.3}`` to ``(1, 2.3)``."""
-    rv = []
-    for name, (dtype, _) in np_type.fields.items():
-        val = d[name]
-        if dtype.names is not None and isinstance(val, dict):
-            rv.append(_dict_to_record(dtype, val))
-        else:
-            rv.append(val)
-    return tuple(rv)
+def _literal_scalar(scalar, value, op, *, within, argname=None, keyword_name=None):
+    """Return literal ``value``, an operand of ``op`` with ``scalar`` on either side, as a Scalar.
+
+    It is typed as any literal operand is (``literals._literal_operand``), as the
+    left operand when ``argname`` is ``"left"``. A value that cannot be a Scalar
+    raises TypeError, naming ``argname`` or ``keyword_name``.
+    """
+    value, dtype = _literal_operand(scalar.dtype, value, op, left=argname == "left")
+    try:
+        return Scalar.from_value(value, dtype, is_cscalar=False, name="")
+    except TypeError:
+        return scalar._expect_type(
+            value,
+            Scalar,
+            within=within,
+            argname=argname,
+            keyword_name=keyword_name,
+            extra_message="Literal scalars also accepted.",
+            op=op,
+        )
+
+
+def _union_default(obj, default, input_dtype, op, keyword_name):
+    """Return ``default`` for ``obj.ewise_union`` as a Scalar, where the op takes ``input_dtype``.
+
+    GraphBLAS casts a default to the op's input type, and a UDT casts only to
+    itself, so where that is a UDT the default becomes an element of it and must
+    fit (``literals._check_literal_fits``). Otherwise a literal default is typed
+    as any literal operand is (``literals._literal_operand``), and a Scalar keeps
+    its type. ``keyword_name`` names the argument when ``default`` is not a scalar.
+    """
+    dtype = input_dtype if input_dtype._is_udt else None
+    if type(default) is Scalar:
+        _check_scalar_fits(dtype, default)
+        return _as_scalar(default, dtype, is_cscalar=False)  # pragma: is_grbscalar
+    if dtype is not None:
+        _check_literal_fits(dtype, default)
+    else:
+        default, dtype = _literal_operand(
+            input_dtype, default, op, left=keyword_name == "left_default"
+        )
+    try:
+        return Scalar.from_value(
+            default,
+            dtype,
+            is_cscalar=False,  # pragma: is_grbscalar
+            name="",
+        )
+    except TypeError:
+        return obj._expect_type(
+            default,
+            Scalar,
+            within="ewise_union",
+            keyword_name=keyword_name,
+            extra_message="Literal scalars also accepted.",
+            op=op,
+        )
 
 
 _MATERIALIZE = Scalar.from_value(lib.GrB_MATERIALIZE, is_cscalar=True, name="GrB_MATERIALIZE")

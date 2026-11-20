@@ -147,13 +147,13 @@ class IndexerResolver:
         return self.indices[0]._py_index()
 
     def parse_indices(self, indices, shape):
-        """
-        Returns
+        """Returns
         -------
             [(rows, rowsize), (cols, colsize)] for Matrix
             [(idx, idx_size)] for Vector
 
         Within each tuple, if the index is of type int, the size will be None
+
         """
         if len(shape) == 1:
             if type(indices) is tuple:
@@ -176,6 +176,18 @@ class IndexerResolver:
     def parse_index(self, index, typ, size):
         from .scalar import _as_scalar
 
+        if typ is int:
+            # Fast path for a Python int, the common case: it skips the two
+            # np.issubdtype checks below, about 125 ns each. ``typ`` is ``int`` only
+            # for an exact int (output_type gives bool and numpy integers their own
+            # types), and an int is signed, so this matches the signedinteger branch.
+            if index >= size:
+                raise IndexError(f"Index out of range: index={index}, size={size}")
+            if index < 0:
+                index = index + size
+                if index < 0:
+                    raise IndexError(f"Index out of range: index={index - size}, size={size}")
+            return AxisIndex(None, _as_scalar(index, _INDEX, is_cscalar=True), None, size)
         if np.issubdtype(typ, np.integer):
             if index >= size:
                 raise IndexError(f"Index out of range: index={index}, size={size}")
@@ -281,6 +293,8 @@ class Assigner:
     def __eq__(self, other):
         raise TypeError(f"__eq__ not defined for objects of type {type(self)}.")
 
+    __hash__ = None
+
     def __bool__(self):
         raise TypeError(f"__bool__ not defined for objects of type {type(self)}.")
 
@@ -288,6 +302,7 @@ class Assigner:
 class AmbiguousAssignOrExtract:
     __slots__ = "parent", "resolved_indexes", "_value", "__weakref__"
     _is_scalar = False
+    __array_priority__ = 1000  # numpy's operators defer to ours; see BaseType
 
     def __init__(self, parent, resolved_indexes):
         self.parent = parent
@@ -312,14 +327,14 @@ class AmbiguousAssignOrExtract:
         Updater(self.parent, opts=opts)._setitem(self.resolved_indexes, expr, is_submask=False)
 
     def new(self, dtype=None, *, mask=None, input_mask=None, name=None, **opts):
-        """
-        Force extraction of the indexes into a new object
+        """Force extraction of the indexes into a new object.
+
         dtype and mask are the only controllable parameters.
         """
         if input_mask is not None:
             if mask is not None:
                 raise TypeError("mask and input_mask arguments cannot both be given")
-            from .base import _check_mask
+            from .mask import _check_mask
 
             input_mask = _check_mask(input_mask, self.parent)
             mask = self._input_mask_to_mask(input_mask, **opts)
@@ -473,6 +488,8 @@ class Updater:
     def __eq__(self, other):
         raise TypeError(f"__eq__ not defined for objects of type {type(self)}.")
 
+    __hash__ = None
+
     def __bool__(self):
         raise TypeError(f"__bool__ not defined for objects of type {type(self)}.")
 
@@ -480,6 +497,7 @@ class Updater:
 class InfixExprBase:
     __slots__ = "left", "right", "_expr", "__weakref__"
     _is_scalar = False
+    __array_priority__ = 1000  # numpy's operators defer to ours; see BaseType
 
     def __init__(self, left, right):
         self.left = left
@@ -506,6 +524,10 @@ class InfixExprBase:
             # Rely on the default operator for `x @ y`
             self._expr = getattr(self.left, self.method_name)(self.right)
         return self._expr
+
+    def _call_left(self, method_name, *args, **kwargs):
+        """Call the left operand's ``method_name`` with the right operand, as ``op(x & y)`` does."""
+        return getattr(self.left, method_name)(self.right, *args, **kwargs)
 
     def _get_value(self, attr=None, default=None):
         expr = self._to_expr()

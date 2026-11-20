@@ -1,18 +1,20 @@
 import itertools
 import pickle
 import string
-import sys
+import warnings
 
 import numpy as np
 import pytest
 
 import graphblas as gb
 from graphblas import core, dtypes
+from graphblas.core import _supports_udfs as supports_udfs
 from graphblas.core import lib
+from graphblas.core.operator.udt_codegen import _has_jit_set
+from graphblas.core.utils import values_to_numpy_buffer
 from graphblas.dtypes import lookup_dtype
 
 suitesparse = gb.backend == "suitesparse"
-is_win = sys.platform.startswith("win")
 
 all_dtypes = [
     dtypes.BOOL,
@@ -212,8 +214,114 @@ def test_default_names():
     )
     assert _default_name(np.dtype("(29,)uint8")) == "UINT8[29]"
     assert _default_name(np.dtype("(3,4)bool")) == "BOOL[3, 4]"
-    assert _default_name(np.dtype((np.dtype("(5,)float64"), (6,)))) == "FP64[5][6]"
+    assert _default_name(np.dtype((np.dtype([("x", np.int32)]), (6,)))) == "{'x': INT32}[6]"
     assert _default_name(np.dtype("S5")) == "dtype('S5')"
+
+
+def test_nested_subarrays_register_flat():
+    """An array-of-arrays dtype registers as the flat array UDT with its layout.
+
+    numpy keeps ``np.dtype((np.dtype((np.float32, (7,))), (3,)))`` layered and
+    compares it unequal to ``np.dtype((np.float32, (3, 7)))``, but nothing else
+    tells the two apart: same bytes, same expanded ``(..., 3, 7)`` array, same
+    Numba type. As two DataTypes they would have separate GrB_Types, which
+    SuiteSparse refuses to mix, and the layered one breaks code that reads
+    ``subdtype`` as ``(scalar, shape)``.
+    """
+    flat = np.dtype((np.float32, (3, 7)))
+    layered = np.dtype((np.dtype((np.float32, (7,))), (3,)))
+    assert layered != flat
+    udt = lookup_dtype(layered)
+    assert udt.np_type == flat
+    assert udt.name == "FP32[3, 7]"
+    assert lookup_dtype(flat) is udt
+    assert dtypes.register_anonymous(layered) is udt
+    assert udt == layered
+    assert pickle.loads(pickle.dumps(udt)) is udt
+    if _has_jit_set:
+        assert udt.jit_c_definition is not None
+
+    deeper = np.dtype((np.dtype((np.dtype((np.int16, (7,))), (2,))), (3,)))
+    assert lookup_dtype(deeper).np_type == np.dtype((np.int16, (3, 2, 7)))
+
+
+def test_nested_subarrays_register_flat_in_records():
+    """Record fields flatten too, keeping offsets, itemsize, alignment, and titles."""
+    point = np.dtype((np.float32, (5,)))
+    layered = np.dtype([("fl_id", np.int16), ("fl_tri", point, (3,))], align=True)
+    flat = np.dtype([("fl_id", np.int16), ("fl_tri", np.float32, (3, 5))], align=True)
+    udt = lookup_dtype(layered)
+    assert udt.np_type == flat
+    assert udt.np_type.isalignedstruct
+    assert lookup_dtype(flat) is udt
+
+    packed = np.dtype([("fl_a", np.int8), ("fl_b", point, (2,))])
+    assert lookup_dtype(packed).np_type == np.dtype(
+        [("fl_a", np.int8), ("fl_b", np.float32, (2, 5))]
+    )
+
+    titled = np.dtype({"names": ["fl_t"], "formats": [(point, (4,))], "titles": ["Tee"]})
+    assert lookup_dtype(titled).np_type == np.dtype(
+        {"names": ["fl_t"], "formats": [(np.float32, (4, 5))], "titles": ["Tee"]}
+    )
+
+    # An array of records whose field nests subarrays.
+    assert lookup_dtype(np.dtype((layered, (2,)))).np_type == np.dtype((flat, (2,)))
+
+
+def test_nested_subarray_record_values_load_intact():
+    """Values whose record dtype nests subarrays load into the flattened UDT intact.
+
+    numpy casts between a field of two ``FP64[3]`` elements and an
+    ``FP64[2, 3]`` field wrongly in both directions: ``astype``,
+    ``np.array(..., dtype=)``, and item assignment all scramble the values. The
+    bytes already match, so ingest views such values instead of casting them.
+    """
+    point = np.dtype((np.float64, (3,)))
+    layered = np.dtype([("li_k", np.int64), ("li_pts", point, (2,))], align=True)
+    udt = lookup_dtype(layered)
+    vals = np.zeros(2, layered)
+    vals["li_k"] = [1, 2]
+    vals["li_pts"] = np.arange(12.0).reshape(2, 2, 3)
+
+    # Inferring the dtype views the values too, so the pair agrees.
+    arr, dtype = values_to_numpy_buffer(vals)
+    assert dtype is udt
+    assert arr.dtype == udt.np_type
+    np.testing.assert_array_equal(arr["li_pts"], vals["li_pts"])
+
+    s = gb.Scalar.from_value(vals[0], dtype=udt)
+    np.testing.assert_array_equal(s.value["li_pts"], vals["li_pts"][0])
+
+    # Off SuiteSparse, ``build`` uses ``binary.any`` as its ``dup_op``, which a
+    # UDT gets only by compiling it with Numba.
+    if suitesparse or supports_udfs:
+        v = gb.Vector.from_coo([0, 1], vals, dtype=udt)
+        np.testing.assert_array_equal(v[1].new().value["li_pts"], vals["li_pts"][1])
+        v = gb.Vector.from_coo([0, 1], vals)
+        assert v.dtype is udt
+        np.testing.assert_array_equal(v[1].new().value["li_pts"], vals["li_pts"][1])
+        v[0] = vals[1]
+        np.testing.assert_array_equal(v[0].new().value["li_pts"], vals["li_pts"][1])
+
+
+@pytest.mark.skipif("not supports_udfs")
+def test_lookup_numba_type_goes_through_numpy_dtype():
+    """A UDT's Numba type resolves through its numpy dtype, not a registry key.
+
+    Regression: two dtypes sharing a Numba type resolved to whichever
+    registered last, and an unregistered layout did not resolve.
+    """
+    import numba
+
+    nb_type = numba.typeof(np.dtype((np.int32, (2, 9)))).dtype
+    udt = lookup_dtype(nb_type)
+    assert udt.np_type == np.dtype((np.int32, (2, 9)))
+    assert lookup_dtype(np.dtype((np.dtype((np.int32, (9,))), (2,)))) is udt
+    assert lookup_dtype(nb_type) is udt
+
+    rec = dtypes.register_anonymous(np.dtype([("nb_q", np.int32), ("nb_r", np.float32)]))
+    assert lookup_dtype(numba.typeof(rec.np_type).dtype) is rec
 
 
 def test_record_dtype_from_dict():
@@ -221,9 +329,299 @@ def test_record_dtype_from_dict():
     assert dtype.name == "{'x': INT64, 'y': FP64}"
 
 
+def test_record_dtype_from_dict_of_strings():
+    """A dict whose first value is a string registers as a record, as one starting with a type."""
+    dtype = dtypes.register_anonymous({"dict_s_pos": "FP64[3]", "dict_s_id": int})
+    assert dtype.np_type == np.dtype(
+        [("dict_s_pos", np.float64, (3,)), ("dict_s_id", np.int64)], align=True
+    )
+    dtype = dtypes.register_anonymous({"dict_s_a": "INT8", "dict_s_b": "f4"})
+    assert dtype.np_type == np.dtype([("dict_s_a", np.int8), ("dict_s_b", np.float32)], align=True)
+    with pytest.raises(ValueError, match="Unknown dtype"):
+        dtypes.register_anonymous({"dict_s_c": "not a dtype"})
+
+
+def test_register_anonymous_from_dataclass():
+    """A ``@dataclass`` (class or instance) registers as a record UDT, fields and all."""
+    from dataclasses import dataclass
+
+    @dataclass
+    class DcEdge:
+        weight: float
+        count: int
+
+    # The class gives the UDT its name.
+    udt = dtypes.register_anonymous(DcEdge)
+    assert udt.name == "DcEdge"
+    assert "weight" in udt.np_type.names
+    assert "count" in udt.np_type.names
+
+    # The same np.dtype gives the same DataType, renamed to the name given.
+    udt2 = dtypes.register_anonymous(DcEdge, "_DcEdgeAlias")
+    assert udt2 is udt
+    assert udt.name == "_DcEdgeAlias"
+
+    # An instance works too.
+    e = DcEdge(weight=1.5, count=10)
+    udt3 = dtypes.register_anonymous(e, "_DcEdgeFromInst")
+    assert udt3 is udt
+
+    # Empty dataclasses are rejected; a zero-field record UDT isn't useful.
+    @dataclass
+    class _Empty:
+        pass
+
+    with pytest.raises(ValueError, match="at least one field"):
+        dtypes.register_anonymous(_Empty)
+
+
+def test_register_anonymous_zero_size():
+    for dtype in [str, bytes, np.dtype("U"), np.dtype([]), np.dtype((np.int64, (0,)))]:
+        with pytest.raises(ValueError, match="size of 0"):
+            dtypes.register_anonymous(dtype)
+    with pytest.raises(ValueError, match="Unknown dtype"):
+        dtypes.lookup_dtype(str)
+
+
+def test_register_anonymous_array_numba_cannot_type():
+    # Numba cannot type an array of these, alone, in a record or in an array of records.
+    # Numba's own error, kept as the cause, is an AttributeError such as
+    # "'Boolean' object has no attribute 'bitwidth'".
+    for np_type, element, instead in [
+        (np.dtype((np.bool_, (2,))), "bool", "uint8"),
+        (np.dtype(([("_nbt_e", np.bool_, (2,))], (3,))), "bool", "uint8"),
+        (np.dtype(("M8[s]", (2, 3))), "datetime64", "int64"),
+        (np.dtype([("_nbt_a", np.int8), ("_nbt_b", "m8[ns]", (2,))]), "timedelta64", "int64"),
+        (np.dtype(("U3", (2,))), "str", "uint32"),
+        (np.dtype([("_nbt_c", [("_nbt_d", "S2", (2,))])]), "bytes", "uint8"),
+    ]:
+        if not supports_udfs:
+            # Without Numba nothing types it, so it registers
+            assert dtypes.register_anonymous(np_type).np_type == np_type
+            continue
+        match = f"cannot type an array of {element}.*use an array of {instead}"
+        with pytest.raises(ValueError, match=match) as exc_info:
+            dtypes.register_anonymous(np_type)
+        assert isinstance(exc_info.value.__cause__, AttributeError)
+        assert np_type not in core.dtypes._registry
+
+
+def test_register_anonymous_from_dataclass_deferred_annotations():
+    """Dataclass fields annotated as strings (PEP 563 / 649) resolve through ``lookup_dtype``."""
+    from dataclasses import make_dataclass
+
+    _DcDeferred = make_dataclass("_DcDeferred", [("deferred_x", "int"), ("deferred_y", "float")])
+    udt = dtypes.register_anonymous(_DcDeferred)
+    assert udt.np_type.names == ("deferred_x", "deferred_y")
+    assert udt.np_type.fields["deferred_x"][0] == np.int64
+    assert udt.np_type.fields["deferred_y"][0] == np.float64
+
+
+def test_register_new_from_dataclass():
+    """``register_new(MyDataclass)`` infers the dtype name from the class name."""
+    from dataclasses import dataclass
+
+    @dataclass
+    class _DcRegNew:
+        a: int
+        b: float
+
+    udt = dtypes.register_new(_DcRegNew)
+    assert udt.name == "_DcRegNew"
+    assert udt is dtypes._DcRegNew
+    # A name and a dtype work too.
+
+    @dataclass
+    class _DcRegNew2:
+        x: int
+
+    udt2 = dtypes.register_new("_DcRegNewAlias", _DcRegNew2)
+    assert udt2.name == "_DcRegNewAlias"
+    # A single argument that is not a dataclass is a TypeError.
+    with pytest.raises(TypeError, match="requires both"):
+        dtypes.register_new(np.dtype([("x", np.int64)]))
+
+
+def test_register_anonymous_from_dataclass_instance_default_name():
+    """``register_anonymous(instance)`` without ``name=`` defaults to the class name."""
+    from dataclasses import dataclass
+
+    @dataclass
+    class _DcInstName:
+        v: float
+
+    inst = _DcInstName(v=1.5)
+    udt = dtypes.register_anonymous(inst)
+    assert udt.name == "_DcInstName"
+
+
+@pytest.mark.skipif("not supports_udfs")
+@pytest.mark.skipif("not _has_jit_set")
+def test_udt_with_macro_field_name_falls_back_to_cfunc():
+    """A field named like a C macro (``M_PI``) gets no C definition, and lifting warns once.
+
+    The preprocessor would expand ``M_PI`` to a number inside the ``typedef``,
+    and the kernel would not compile; ``_C_RESERVED`` lists such names. More
+    macros are in ``test_udt_field_named_like_a_standard_macro_skips_the_jit``
+    in ``test_ssjit.py``.
+    """
+    from graphblas.core.ss import jit_config
+    from graphblas.exceptions import NoJITWarning
+
+    record_dtype = np.dtype([("M_PI", np.float64), ("other", np.float64)], align=True)
+    udt = dtypes.register_anonymous(record_dtype, "_MacroFieldUdt")
+    assert udt.jit_c_name is None
+    assert udt.jit_c_definition is None
+
+    jit_config._warned_no_jit_for.discard(("plus", udt.name))
+    with pytest.warns(NoJITWarning, match="without JIT"):
+        plus_udt = gb.binary.plus[udt]
+    assert plus_udt.jit_c_source is None
+    # Once per (op, dtype): the same pair again is silent
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        jit_config._maybe_warn_no_jit(op_name="plus", dtype_name=udt.name)
+
+
+@pytest.mark.skipif("not supports_udfs")
+@pytest.mark.skipif("not _has_jit_set")
+def test_udt_with_c_reserved_field_name_falls_back_to_cfunc():
+    """A field named with a C reserved word gets no C definition; lifted ops warn and run."""
+    from graphblas.core.ss import jit_config
+    from graphblas.exceptions import NoJITWarning
+
+    # ``class`` is a C++ reserved word and is in our ``_C_RESERVED`` set.
+    record_dtype = np.dtype([("class", np.int64), ("ok_field", np.int64)], align=True)
+    udt = dtypes.register_anonymous(record_dtype, "_CReservedUdt")
+
+    assert udt.jit_c_name is None
+    assert udt.jit_c_definition is None
+
+    # The warning comes once per (op, dtype); forget an earlier one, whatever
+    # the test order.
+    jit_config._warned_no_jit_for.discard(("plus", udt.name))
+    with pytest.warns(NoJITWarning, match="without JIT") as record:
+        plus_udt = gb.binary.plus[udt]
+    # It blames the UDT; see test_no_jit_warning_blames_the_udt_not_the_host_jit_state.
+    assert "not expressible as a C struct" in str(record[0].message)
+    assert plus_udt.jit_c_source is None
+    # ``eq`` has its own C codegen (a BOOL result from leaf comparisons), so check it too.
+    assert gb.binary.eq[udt].jit_c_source is None
+    v = gb.Vector(udt, size=2)
+    v[0] = (1, 10)
+    v[1] = (2, 20)
+    w = gb.Vector(udt, size=2)
+    w[0] = (100, 1000)
+    w[1] = (200, 2000)
+    result = v.ewise_mult(w, plus_udt).new()
+    assert tuple(result[0].new().value) == (101, 1010)
+    assert tuple(result[1].new().value) == (202, 2020)
+
+
+@pytest.mark.skipif("not supports_udfs")
+@pytest.mark.skipif("not _has_jit_set")
+def test_no_jit_warning_blames_the_udt_not_the_host_jit_state():
+    """A NoJITWarning for a UDT with no C definition blames the UDT, whatever the host's JIT state.
+
+    Where the JIT probe fails, init leaves ``jit_c_control`` at ``'run'`` and
+    caches the probe's ``False``. Neither kept this UDT from a C definition, so
+    a message naming either points at a setting that cannot fix it.
+    Regression: on such a host the message blamed ``jit_c_control``.
+    """
+    from graphblas.core.ss import jit_config
+    from graphblas.exceptions import NoJITWarning
+
+    # ``switch`` is a C reserved word; the field names are unique to this test
+    # because ``register_anonymous`` caches one DataType per ``np.dtype``.
+    record_dtype = np.dtype([("switch", np.int64), ("plain", np.int64)], align=True)
+    udt = dtypes.register_anonymous(record_dtype, "_ProbeFailedUdt")
+
+    prev_control = gb.ss.config["jit_c_control"]
+    prev_enabled = jit_config._jit_enabled_for_udt
+    try:
+        gb.ss.config["jit_c_control"] = "run"
+        jit_config._jit_enabled_for_udt = False
+        jit_config._warned_no_jit_for.discard(("plus", udt.name))
+        with pytest.warns(NoJITWarning, match="not expressible as a C struct") as record:
+            gb.binary.plus[udt]
+    finally:
+        gb.ss.config["jit_c_control"] = prev_control
+        jit_config._jit_enabled_for_udt = prev_enabled
+    assert not any("jit_c_control" in str(w.message) for w in record)
+
+
+@pytest.mark.skipif("not _has_jit_set")
+def test_udt_jit_c_info_pinned_at_first_register():
+    """A renamed UDT keeps the C name and definition of its first registration.
+
+    SuiteSparse takes ``GxB_JIT_C_DEFINITION`` only once per ``GrB_Type``, so
+    registering the same ``np.dtype`` under a new name changes ``name`` but not
+    the C name the kernels use. ``jit_c_name`` and ``jit_c_definition`` report
+    what SuiteSparse has.
+    """
+    # Field names unique to this test, so no other test registers this np.dtype first.
+    record_dtype = np.dtype([("pin_a", np.int64), ("pin_b", np.int64)], align=True)
+    udt = dtypes.register_anonymous(record_dtype, "_PinUDT_first")
+    assert udt.jit_c_name == "gbudt__PinUDT_first"
+
+    udt2 = dtypes.register_anonymous(record_dtype, "_PinUDT_renamed")
+    assert udt2 is udt
+    assert udt.name == "_PinUDT_renamed"
+    assert udt.jit_c_name == "gbudt__PinUDT_first"
+    assert "_PinUDT_first" in udt.jit_c_definition
+
+
+@pytest.mark.skipif("not _has_jit_set")
+def test_udt_layouts_under_one_name_get_their_own_jit_c_names():
+    """Two UDT layouts registered under one name get distinct C names.
+
+    SuiteSparse's JIT knows a type by its C name alone. Regression: the second
+    layout ran kernels compiled for the first, giving wrong values or heap
+    corruption.
+    """
+    small = dtypes.register_anonymous(np.dtype((np.int16, (1, 3, 1))), "_SameJitName")
+    big = dtypes.register_anonymous(np.dtype((np.int16, (2, 1, 7))), "_SameJitName")
+    assert small.jit_c_name == "gbudt__SameJitName"
+    assert big.jit_c_name != small.jit_c_name
+    assert big.jit_c_name in big.jit_c_definition
+    # Nor may a typedef registered in C take a name a UDT already has.
+    with pytest.raises(ValueError, match="unavailable"):
+        dtypes.ss.register_new(
+            small.jit_c_name, f"typedef struct {{ int8_t q ; }} {small.jit_c_name} ;"
+        )
+    # The rest compiles kernels for both layouts, which needs a C compiler the JIT can use.
+    # Asked under 'on': a 'run' the session set (GRAPHBLAS_JIT_C_CONTROL) would answer no.
+    from graphblas.core.ss.jit_config import _enable_jit_for_udt
+
+    jit_c_control = gb.ss.config["jit_c_control"]
+    gb.ss.config["jit_c_control"] = "on"
+    try:
+        if not _enable_jit_for_udt():
+            pytest.skip("the JIT cannot compile here (no usable C compiler)")
+        for udt in [small, big]:
+            shape = udt.np_type.shape
+            one = np.full(shape, 1, np.int16)
+            two = np.full(shape, 2, np.int16)
+            v = gb.Vector(udt, size=4)
+            v[0] = one
+            v[1] = one  # iso
+            v[2] = two  # no longer iso: SuiteSparse expands the iso value
+            values = [v[i].new().value.tolist() for i in range(3)]
+            assert values == [one.tolist(), one.tolist(), two.tolist()]
+    finally:
+        gb.ss.config["jit_c_control"] = jit_c_control
+
+
 def test_dtype_to_from_string():
     types = [dtypes.BOOL, dtypes.FP64]
     for c in string.ascii_letters:
+        if c == "T":
+            # See NEP 55 about StringDtype "T". Notably, this doesn't work:
+            # >>> np.dtype(np.dtype("T").str)
+            continue
+        if c == "a":
+            # Data type alias 'a' was deprecated in NumPy 2.0. Use the 'S' alias instead.
+            continue
         try:
             dtype = np.dtype(c)
             types.append(dtype)
@@ -240,19 +638,30 @@ def test_dtype_to_from_string():
             assert dtype == dtype2
 
 
+def test_dtype_to_string_aligned_outer_packed_inner():
+    """An aligned record with a packed record field round-trips through ``_dtype_to_string``.
+
+    numpy cannot rebuild ``str(np_type)``: it applies the outer alignment to the
+    inner record and rejects the record field's offset, so ``_dtype_to_string``
+    spells out the offsets instead (see the comment there). Regression: this raised
+    ``ValueError: Unable to reliably convert dtype to string and back``, and so
+    did ``register_anonymous``.
+    """
+    packed_inner = np.dtype([("inner_a", np.int32), ("inner_b", np.float64)])
+    outer = np.dtype([("flag", np.int32), ("coord", packed_inner)], align=True)
+    s = core.dtypes._dtype_to_string(outer)
+    rt = core.dtypes._string_to_dtype(s)
+    rt_np = rt.np_type
+    assert rt_np == outer
+    assert outer.fields["flag"] == rt_np.fields["flag"]
+    assert outer.fields["coord"] == rt_np.fields["coord"]
+    udt = dtypes.register_anonymous(outer, "_NestedAlignPacked")
+    assert udt.np_type == outer
+
+
 def test_has_complex():
-    """Only SuiteSparse has complex (with Windows support in Python after v7.4.3.1)"""
-    if not suitesparse:
-        assert not dtypes._supports_complex
-        return
-    if not is_win:
-        assert dtypes._supports_complex
-        return
-
-    import suitesparse_graphblas as ssgb
-    from packaging.version import parse
-
-    assert dtypes._supports_complex == (parse(ssgb.__version__) >= parse("7.4.3.1"))
+    """Only SuiteSparse has complex."""
+    assert dtypes._supports_complex == suitesparse
 
 
 def test_has_ss_attribute():

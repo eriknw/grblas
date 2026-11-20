@@ -2,7 +2,7 @@ import inspect
 import re
 from types import FunctionType
 
-from ... import _STANDARD_OPERATOR_NAMES, op, unary
+from ... import _STANDARD_OPERATOR_NAMES, backend, op, unary
 from ...dtypes import (
     BOOL,
     FP32,
@@ -27,7 +27,6 @@ from .base import (
     OpBase,
     ParameterizedUdf,
     TypedOpBase,
-    _deserialize_parameterized,
     _hasop,
 )
 
@@ -36,7 +35,14 @@ if _supports_complex:
 if _has_numba:
     import numba
 
-    from .base import _get_udt_wrapper
+    from .udf import (
+        _bool_to_int8,
+        _compile_for_dtype,
+        _compile_udf_for_udt,
+        _finalize_udt_op,
+        _get_udt_wrapper,
+        _resolve_udt_return_type,
+    )
 
 ffi_new = ffi.new
 
@@ -73,6 +79,7 @@ class TypedBuiltinUnaryOp(TypedOpBase):
 class TypedUserUnaryOp(TypedOpBase):
     __slots__ = ()
     opclass = "UnaryOp"
+    _owns_gb_obj = True
 
     def __init__(self, parent, name, type_, return_type, gb_obj):
         super().__init__(parent, name, type_, return_type, gb_obj, f"{name}_{type_}")
@@ -104,20 +111,6 @@ class ParameterizedUnaryOp(ParameterizedUdf):
         unary._parameterized_info = (self, args, kwargs)
         return UnaryOp.register_anonymous(unary, self.name, is_udt=self._is_udt)
 
-    def __reduce__(self):
-        name = f"unary.{self.name}"
-        if not self._anonymous and name in _STANDARD_OPERATOR_NAMES:  # pragma: no cover
-            return name
-        return (self._deserialize, (self.name, self.func, self._anonymous))
-
-    @staticmethod
-    def _deserialize(name, func, anonymous):
-        if anonymous:
-            return UnaryOp.register_anonymous(func, name, parameterized=True)
-        if (rv := UnaryOp._find(name)) is not None:
-            return rv
-        return UnaryOp.register_new(name, func, parameterized=True)
-
 
 def _identity(x):
     return x  # pragma: no cover (numba)
@@ -127,11 +120,22 @@ def _one(x):
     return 1  # pragma: no cover (numba)
 
 
+if _has_numba:
+    from ..udt import BUILTIN_UDT_UNARY_OPS as _BUILTIN_UDT_UNARY_OPS
+    from .udt_codegen import (
+        _has_jit_set,
+        _maybe_warn_jit_skipped,
+        compile_udt_cast_wrapper,
+        compile_udt_unary_wrapper,
+        set_jit_c_on_op,
+    )
+
+
 class UnaryOp(OpBase):
     """Takes one input and returns one output, possibly of a different data type.
 
     Built-in and registered UnaryOps are located in the ``graphblas.unary`` namespace
-    as well as in the ``graphblas.ops`` combined namespace.
+    as well as in the ``graphblas.op`` combined namespace.
     """
 
     __slots__ = "orig_func", "is_positional", "_is_udt", "_numba_func"
@@ -174,16 +178,16 @@ class UnaryOp(OpBase):
         if name is None:
             name = getattr(func, "__name__", "<anonymous_unary>")
         success = False
-        unary_udf = numba.njit(func)
+        # Set on the Dispatcher too, not only on the cfunc wrapper; see the note in
+        # ``BinaryOp._build``.
+        unary_udf = numba.njit(func, error_model="numpy")
         new_type_obj = cls(name, func, anonymous=anonymous, is_udt=is_udt, numba_func=unary_udf)
         return_types = {}
         nt = numba.types
         if not is_udt:
             for type_ in _sample_values:
                 sig = (type_.numba_type,)
-                try:
-                    unary_udf.compile(sig)
-                except numba.TypingError:
+                if not _compile_for_dtype(unary_udf, sig):
                     continue
                 ret_type = lookup_dtype(unary_udf.overloads[sig].signature.return_type)
                 if ret_type != type_ and (
@@ -199,11 +203,8 @@ class UnaryOp(OpBase):
                 elif type_ == BOOL and ret_type == INT64 and return_types.get(INT8) == INT8:
                     ret_type = INT8
 
-                # Numba is unable to handle BOOL correctly right now, but we have a workaround
-                # See: https://github.com/numba/numba/issues/5395
-                # We're relying on coercion behaving correctly here
-                input_type = INT8 if type_ == BOOL else type_
-                return_type = INT8 if ret_type == BOOL else ret_type
+                input_type = _bool_to_int8(type_)
+                return_type = _bool_to_int8(ret_type)
 
                 # Build wrapper because GraphBLAS wants pointers and void return
                 wrapper_sig = nt.void(
@@ -232,7 +233,9 @@ class UnaryOp(OpBase):
                     def unary_wrapper(z, x):
                         z[0] = unary_udf(x[0])  # pragma: no cover (numba)
 
-                unary_wrapper = numba.cfunc(wrapper_sig, nopython=True)(unary_wrapper)
+                unary_wrapper = numba.cfunc(wrapper_sig, nopython=True, error_model="numpy")(
+                    unary_wrapper
+                )
                 new_unary = ffi_new("GrB_UnaryOp*")
                 check_status_carg(
                     lib.GrB_UnaryOp_new(
@@ -252,24 +255,43 @@ class UnaryOp(OpBase):
     def _compile_udt(self, dtype, dtype2):
         if dtype in self._udt_types:
             return self._udt_ops[dtype]
+        from ..udt import _refuse_half
+
+        _refuse_half(self, dtype)
+        # A built-in type that a lifted op lacks raises the usual KeyError, as in
+        # ``BinaryOp._compile_udt``
+        if not dtype._is_udt and self._numba_func is None:
+            raise KeyError(f"{self.name} does not work with {dtype}")
+        if self._numba_func is None and _has_numba and self.name in _BUILTIN_UDT_UNARY_OPS:
+            # Lift ``ainv`` or ``abs`` to the UDT
+            py_op = _BUILTIN_UDT_UNARY_OPS[self.name]
+            unary_wrapper, wrapper_sig, ret_type = compile_udt_unary_wrapper(
+                self.name, py_op, dtype
+            )
+            op = _finalize_udt_op(
+                self, dtype, None, ret_type, unary_wrapper, wrapper_sig, TypedUserUnaryOp
+            )
+            # ``_has_jit_set`` is False on the vanilla backend.
+            if _has_jit_set:
+                op._jit_c_info = set_jit_c_on_op(
+                    op.gb_obj, self.name, py_op, dtype, lib.GrB_UnaryOp_set_String, arity=1
+                )
+                _maybe_warn_jit_skipped(op._jit_c_info, self.name, dtype.name)
+            return op
+        if self._numba_func is None:
+            raise KeyError(f"{self.name} does not work with {dtype}")
 
         numba_func = self._numba_func
         sig = (dtype.numba_type,)
-        numba_func.compile(sig)  # Should we catch and give additional error message?
-        ret_type = lookup_dtype(numba_func.overloads[sig].signature.return_type)
-
-        unary_wrapper, wrapper_sig = _get_udt_wrapper(numba_func, ret_type, dtype)
-        unary_wrapper = numba.cfunc(wrapper_sig, nopython=True)(unary_wrapper)
-        new_unary = ffi_new("GrB_UnaryOp*")
-        check_status_carg(
-            lib.GrB_UnaryOp_new(new_unary, unary_wrapper.cffi, ret_type._carg, dtype._carg),
-            "UnaryOp",
-            new_unary[0],
+        _compile_udf_for_udt(numba_func, sig, op_kind="unary", op_name=self.name, dtypes=(dtype,))
+        numba_ret_type = numba_func.overloads[sig].signature.return_type
+        ret_type = _resolve_udt_return_type(numba_ret_type, dtype)
+        unary_wrapper, wrapper_sig = _get_udt_wrapper(
+            numba_func, ret_type, dtype, numba_ret_type=numba_ret_type
         )
-        op = TypedUserUnaryOp(self, self.name, dtype, ret_type, new_unary[0])
-        self._udt_types[dtype] = ret_type
-        self._udt_ops[dtype] = op
-        return op
+        return _finalize_udt_op(
+            self, dtype, None, ret_type, unary_wrapper, wrapper_sig, TypedUserUnaryOp
+        )
 
     @classmethod
     def register_anonymous(cls, func, name=None, *, parameterized=False, is_udt=False):
@@ -293,7 +315,8 @@ class UnaryOp(OpBase):
             can be used as: ``A.ewise_mult(B, gb.binary.isclose(rel_tol=1e-5))``.
             When creating a parameterized user-defined operator, the ``func``
             parameter must be a callable that *returns* a function that will
-            then get compiled. See the ``user_isclose`` example below.
+            then get compiled. See the ``user_isclose`` example in
+            ``BinaryOp.register_new``.
         is_udt : bool, default False
             Whether the operator is intended to operate on user-defined types.
             If True, then the function will not be automatically compiled for
@@ -302,6 +325,7 @@ class UnaryOp(OpBase):
         Returns
         -------
         UnaryOp or ParameterizedUnaryOp
+
         """
         cls._check_supports_udf("register_anonymous")
         if parameterized:
@@ -330,7 +354,8 @@ class UnaryOp(OpBase):
             can be used as: ``A.ewise_mult(B, gb.binary.isclose(rel_tol=1e-5))``.
             When creating a parameterized user-defined operator, the ``func``
             parameter must be a callable that *returns* a function that will
-            then get compiled. See the ``user_isclose`` example below.
+            then get compiled. See the ``user_isclose`` example in
+            ``BinaryOp.register_new``.
         is_udt : bool, default False
             Whether the operator is intended to operate on user-defined types.
             If True, then the function will not be automatically compiled for
@@ -347,13 +372,14 @@ class UnaryOp(OpBase):
         >>> gb.core.operator.UnaryOp.register_new("plus_one", lambda x: x + 1)
         >>> dir(gb.unary)
         [..., 'plus_one', ...]
+
         """
         cls._check_supports_udf("register_new")
         module, funcname = cls._remove_nesting(name)
         if lazy:
             module._delayed[funcname] = (
                 cls.register_new,
-                {"name": name, "func": func, "parameterized": parameterized},
+                {"name": name, "func": func, "parameterized": parameterized, "is_udt": is_udt},
             )
         elif parameterized:
             unary_op = ParameterizedUnaryOp(name, func, is_udt=is_udt)
@@ -414,10 +440,12 @@ class UnaryOp(OpBase):
             # fmt: on
         ]:
             for name in names:
-                if name in _SS_OPERATORS:
-                    op = unary._deprecated[name]
-                else:
+                if name not in _SS_OPERATORS:
                     op = getattr(unary, name)
+                elif backend == "suitesparse":
+                    op = getattr(unary.ss, name)
+                else:
+                    continue
                 for input_types, target_type in types:
                     typed_op = op._typed_ops[target_type]
                     output_type = op.types[target_type]
@@ -433,11 +461,18 @@ class UnaryOp(OpBase):
         ]:
             unop.orig_func = func
             if _has_numba:
-                unop._numba_func = numba.njit(func)
+                unop._numba_func = numba.njit(func, error_model="numpy")
             else:
                 unop._numba_func = None
             unop._udt_types = {}
             unop._udt_ops = {}
+        # Lift ``ainv`` and ``abs`` to UDTs
+        if _has_numba:
+            for op_name in _BUILTIN_UDT_UNARY_OPS:
+                unop = getattr(unary, op_name, None)
+                if unop is not None:
+                    unop._udt_types = {}
+                    unop._udt_ops = {}
         cls._initialized = True
 
     def __init__(
@@ -459,13 +494,26 @@ class UnaryOp(OpBase):
             self._udt_types = {}  # {dtype: DataType}
             self._udt_ops = {}  # {dtype: TypedUserUnaryOp}
 
-    def __reduce__(self):
-        if self._anonymous:
-            if hasattr(self.orig_func, "_parameterized_info"):
-                return (_deserialize_parameterized, self.orig_func._parameterized_info)
-            return (self.register_anonymous, (self.orig_func, self.name))
-        if (name := f"unary.{self.name}") in _STANDARD_OPERATOR_NAMES:
-            return name
-        return (self._deserialize, (self.name, self.orig_func))
-
     __call__ = TypedBuiltinUnaryOp.__call__
+
+
+ParameterizedUnaryOp._op_class = UnaryOp
+
+
+# {to_dtype: UnaryOp}; each one's typed ops are keyed by the type they cast from.
+_udt_casts = {}
+
+
+def _udt_cast_op(dtype, to_dtype):
+    """Return the typed UnaryOp that casts an element of UDT ``dtype`` to UDT ``to_dtype``.
+
+    ``udt._store_cast_op`` decides when to use it, after ``udt._udt_cast_error`` has
+    accepted the pair. It is compiled once per pair and has no C definition.
+    """
+    parent = _udt_casts.get(to_dtype)
+    if parent is None:
+        parent = _udt_casts[to_dtype] = UnaryOp(f"cast_to_{to_dtype}", anonymous=True, is_udt=True)
+    if dtype in parent._udt_ops:
+        return parent._udt_ops[dtype]
+    wrapper, wrapper_sig = compile_udt_cast_wrapper(dtype, to_dtype)
+    return _finalize_udt_op(parent, dtype, None, to_dtype, wrapper, wrapper_sig, TypedUserUnaryOp)

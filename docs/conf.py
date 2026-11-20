@@ -19,7 +19,7 @@ sys.path.insert(0, str(Path("..").resolve()))
 # -- Project information -----------------------------------------------------
 
 project = "python-graphblas"
-copyright = "2020-2023, Anaconda, Inc. and contributors"
+copyright = "2020-2026, Anaconda, Inc. and contributors"
 author = "Anaconda, Inc"
 
 # The full version, including alpha/beta/rc tags
@@ -35,8 +35,8 @@ del version
 # Add any Sphinx extension module names here, as strings. They can be
 # extensions coming with Sphinx (named 'sphinx.ext.*') or your custom
 # ones.
-extensions = ["sphinx.ext.autodoc", "numpydoc", "sphinx_panels", "nbsphinx"]
-html_css_files = ["custom.css"]
+extensions = ["sphinx.ext.autodoc", "numpydoc", "sphinx_design", "nbsphinx"]
+html_css_files = ["custom.css", "matrix.css"]
 html_js_files = ["custom.js"]
 
 # Add any paths that contain templates here, relative to this directory.
@@ -55,14 +55,16 @@ exclude_patterns = ["_build", "Thumbs.db", ".DS_Store"]
 #
 html_theme = "pydata_sphinx_theme"
 
+html_favicon = "_static/img/python-graphblas-logo.svg"
+
 # Add any paths that contain custom static files (such as style sheets) here,
 # relative to this directory. They are copied after the builtin static files,
 # so a file named "default.css" will overwrite the builtin "default.css".
 html_static_path = ["_static"]
 html_theme_options = {
     "logo": {
-        "image_light": "_static/img/logo-name-light.svg",
-        "image_dark": "_static/img/logo-name-dark.svg",
+        "image_light": "_static/img/logo-horizontal-light.svg",
+        "image_dark": "_static/img/logo-horizontal-dark.svg",
     },
     "github_url": "https://github.com/python-graphblas/python-graphblas",
 }

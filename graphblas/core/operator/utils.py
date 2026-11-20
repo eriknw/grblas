@@ -1,7 +1,21 @@
 from types import BuiltinFunctionType, FunctionType, ModuleType
 
-from ... import backend, binary, config, indexunary, monoid, op, select, semiring, unary
+from ... import (
+    _STANDARD_OPERATOR_NAMES,
+    backend,
+    binary,
+    config,
+    indexbinary,
+    indexunary,
+    monoid,
+    op,
+    select,
+    semiring,
+    unary,
+)
 from ...dtypes import UINT64, lookup_dtype, unify
+from ..expr import InfixExprBase
+from ..udt import _monoid_pair_type
 from .base import (
     _SS_OPERATORS,
     OpBase,
@@ -13,6 +27,7 @@ from .base import (
     find_opclass,
 )
 from .binary import BinaryOp
+from .indexbinary import IndexBinaryOp
 from .indexunary import IndexUnaryOp
 from .monoid import Monoid
 from .select import SelectOp
@@ -27,6 +42,21 @@ try:
     BinaryOp._initialize()
     Monoid._initialize()
     Semiring._initialize()
+    # IndexBinaryOp has no built-ins, but must be marked initialized. Until it is,
+    # ``register_new`` records a user's op name as standard, and a standard op pickles
+    # by name, which a new process cannot resolve.
+    IndexBinaryOp._initialize()
+    # Every op in the namespaces now is python-graphblas's own, including those made
+    # outside ``register_new`` (cdiv, truediv, rtruediv, the cdiv semirings) and those
+    # made on first use (binom). Record them all as standard, so they pickle by name
+    # and ``literals._is_builtin_op`` counts them as built-in.
+    for _module in [binary, unary, monoid, semiring, indexunary, select, indexbinary]:
+        _modname = _module.__name__.rsplit(".", 1)[-1]
+        _STANDARD_OPERATOR_NAMES.update(f"{_modname}.{key}" for key in _module._delayed)
+        for _val in list(vars(_module).values()):
+            if isinstance(_val, (OpBase, ParameterizedUdf)) and not _val._anonymous:
+                _STANDARD_OPERATOR_NAMES.add(f"{_modname}.{_val.name}")
+    del _module, _modname, _val
 except Exception:  # pragma: no cover (debug)
     # Exceptions here can often get ignored by Python
     import traceback
@@ -46,6 +76,24 @@ def get_typed_op(op, dtype, dtype2=None, *, is_left_scalar=False, is_right_scala
         # Handle special cases such as first and second (may have UDTs)
         if op._custom_dtype is not None and (rv := op._custom_dtype(op, dtype, dtype2)) is not None:
             return rv
+        # GraphBLAS does not cast a UDT operand, so never unify a UDT with another type:
+        # numpy would promote two records to one of them (or a third), and GraphBLAS
+        # would reject the operand of the other type with GrB_DOMAIN_MISMATCH. An op
+        # that does not lift to UDTs raises KeyError here.
+        if dtype is not dtype2 and (dtype._is_udt or dtype2._is_udt):
+            if op.is_positional:
+                return op[UINT64]
+            if op._udt_types is None:
+                raise KeyError(f"{op.name} does not work with ({dtype}, {dtype2})")
+            if isinstance(op, Monoid):
+                # A Monoid has one type, but used element-wise it acts as its
+                # BinaryOp, which accepts the two types: ``v.ewise_mult(w, monoid.plus)``
+                # works where ``v * w`` does.
+                if kind == "binary":
+                    return get_typed_op(op.binaryop, dtype, dtype2)
+                # Indexed with two types, it has the type they promote to
+                return op[_monoid_pair_type(op.binaryop.name, dtype, dtype2)]
+            return op._compile_udt(dtype, dtype2)
         # Generic case: try to unify the two dtypes
         try:
             return op[
@@ -74,6 +122,9 @@ def get_typed_op(op, dtype, dtype2=None, *, is_left_scalar=False, is_right_scala
     from .agg import Aggregator, TypedAggregator
 
     if isinstance(op, Aggregator):
+        # agg._any_dtype basically serves the same purpose as op._custom_dtype
+        if op._any_dtype is not None and op._any_dtype is not True:
+            return op[op._any_dtype]
         return op[dtype]
     if isinstance(op, TypedAggregator):
         return op
@@ -90,14 +141,23 @@ def get_typed_op(op, dtype, dtype2=None, *, is_left_scalar=False, is_right_scala
             op = semiring_from_string(op)
         elif kind == "binary|aggregator":
             try:
-                op = binary_from_string(op)
+                binop = binary_from_string(op)
             except ValueError:
+                binop = None
+            # Reducing with a BinaryOp that has no Monoid fails, so the Aggregator of that
+            # name wins: "max" is `binary.max`, but "first" is `agg.first`
+            if binop is not None and binop.monoid is not None:
+                op = binop
+            else:
                 try:
                     op = aggregator_from_string(op)
                 except ValueError:
-                    raise ValueError(
-                        f"Unknown binary or aggregator string: {op!r}.  Example usage: '+[int]'"
-                    ) from None
+                    if binop is None:
+                        hint = _ss_hint(binary, op) or "Example usage: '+[int]'"
+                        raise ValueError(
+                            f"Unknown binary or aggregator string: {op!r}.  {hint}"
+                        ) from None
+                    op = binop
 
         else:
             raise ValueError(
@@ -132,6 +192,30 @@ def get_typed_op(op, dtype, dtype2=None, *, is_left_scalar=False, is_right_scala
     raise TypeError(f"Unable to get typed operator from object with type {type(op)}")
 
 
+def _get_typed_op_from_exprs(op, left, right, *, kind=None):
+    if isinstance(left, InfixExprBase):
+        left_op = _get_typed_op_from_exprs(op, left.left, left.right, kind=kind)
+        left_dtype = left_op.type
+    else:
+        left_op = None
+        left_dtype = left.dtype
+    if isinstance(right, InfixExprBase):
+        right_op = _get_typed_op_from_exprs(op, right.left, right.right, kind=kind)
+        if right_op is left_op:
+            return right_op
+        right_dtype = right_op.type2
+    else:
+        right_dtype = right.dtype
+    return get_typed_op(
+        op,
+        left_dtype,
+        right_dtype,
+        is_left_scalar=left._is_scalar,
+        is_right_scalar=right._is_scalar,
+        kind=kind,
+    )
+
+
 def get_semiring(monoid, binaryop, name=None):
     """Get or create a Semiring object from a monoid and binaryop.
 
@@ -142,6 +226,7 @@ def get_semiring(monoid, binaryop, name=None):
     semiring.register_anonymous
     semiring.register_new
     semiring.from_string
+
     """
     monoid, opclass = find_opclass(monoid)
     switched = False
@@ -169,9 +254,10 @@ def get_semiring(monoid, binaryop, name=None):
         monoid_type = monoid.type
         monoid = monoid.parent
     if isinstance(binaryop, BinaryOp):
-        binary_type = None
+        binary_type = binary_type2 = None
     else:
         binary_type = binaryop.type
+        binary_type2 = getattr(binaryop, "type2", binary_type)
         binaryop = binaryop.parent
     if monoid._anonymous or binaryop._anonymous:
         rv = Semiring.register_anonymous(monoid, binaryop, name=name)
@@ -201,18 +287,10 @@ def get_semiring(monoid, binaryop, name=None):
             name = canonical_name
 
         module, funcname = Semiring._remove_nesting(canonical_name, strict=False)
-        rv = (
-            getattr(module, funcname)
-            if funcname in module.__dict__ or funcname in module._delayed
-            else getattr(module, "_deprecated", {}).get(funcname)
-        )
+        rv = getattr(module, funcname) if _hasop(module, funcname) else None
         if rv is None and name != canonical_name:
             module, funcname = Semiring._remove_nesting(name, strict=False)
-            rv = (
-                getattr(module, funcname)
-                if funcname in module.__dict__ or funcname in module._delayed
-                else getattr(module, "_deprecated", {}).get(funcname)
-            )
+            rv = getattr(module, funcname) if _hasop(module, funcname) else None
         if rv is None:
             rv = Semiring.register_new(canonical_name, monoid, binaryop)
         elif rv.monoid is not monoid or rv.binaryop is not binaryop:  # pragma: no cover
@@ -224,6 +302,9 @@ def get_semiring(monoid, binaryop, name=None):
                 setattr(module, funcname, rv)
 
     if binary_type is not None:
+        if binary_type2 is not binary_type and (binary_type._is_udt or binary_type2._is_udt):
+            # A BinaryOp typed on two different UDTs gives a semiring typed on both.
+            return get_typed_op(rv, binary_type, binary_type2)
         return rv[binary_type]
     if monoid_type is not None:
         return rv[monoid_type]
@@ -232,6 +313,8 @@ def get_semiring(monoid, binaryop, name=None):
 
 unary.register_new = UnaryOp.register_new
 unary.register_anonymous = UnaryOp.register_anonymous
+indexbinary.register_new = IndexBinaryOp.register_new
+indexbinary.register_anonymous = IndexBinaryOp.register_anonymous
 indexunary.register_new = IndexUnaryOp.register_new
 indexunary.register_anonymous = IndexUnaryOp.register_anonymous
 select.register_new = SelectOp.register_new
@@ -316,6 +399,18 @@ _str_to_monoid = {
 }
 
 
+def _ss_hint(module, string):
+    """Suggest the ``ss.`` name when ``string`` names an operator in ``module.ss``, else None.
+
+    SuiteSparse-specific operators are named with ``ss.``, such as ``"ss.firsti"``.
+    """
+    s = string.lower().strip()
+    base = s.split("[", 1)[0]
+    if "." not in base and hasattr(getattr(module, "ss", None), base):
+        return f"Did you mean {'ss.' + s!r}?"
+    return None
+
+
 def _from_string(string, module, mapping, example):
     s = string.lower().strip()
     base, *dtype = s.split("[")
@@ -340,7 +435,7 @@ def _from_string(string, module, mapping, example):
         )
     if base in mapping:
         op = mapping[base]
-        if type(op) is str:
+        if isinstance(op, str):
             op = mapping[base] = module.from_string(op)
     elif hasattr(module, base):
         op = getattr(module, base)
@@ -358,7 +453,8 @@ def _from_string(string, module, mapping, example):
         op = getattr(cur, attr, None)
         if op is None:
             name = module.__name__.split(".")[-1]
-            raise ValueError(f"Unknown {name} string: {string!r}.  Example usage: {example!r}")
+            hint = _ss_hint(module, string) or f"Example usage: {example!r}"
+            raise ValueError(f"Unknown {name} string: {string!r}.  {hint}")
     if dtype:
         op = op[dtype]
     return op
@@ -388,11 +484,16 @@ def monoid_from_string(string):
 
 def semiring_from_string(string):
     split = string.split(".")
-    if len(split) == 1:
+    # A semiring name, such as "plus_times" or "ss.min_secondi"
+    if len(split) == 1 or (len(split) == 2 and split[0].strip().lower() == "ss"):
         try:
             return _from_string(string, semiring, {}, "min.+[int]")
         except Exception:
-            pass
+            if hint := _ss_hint(semiring, string):
+                raise ValueError(f"Unknown semiring string: {string!r}.  {hint}") from None
+    # A monoid and a SuiteSparse-specific binary op, such as "min.ss.firsti"
+    if len(split) == 3 and split[1].strip().lower() == "ss":
+        split = [split[0], f"{split[1]}.{split[2]}"]
     if len(split) != 2:
         raise ValueError(
             f"Bad semiring string: {string!r}.  "

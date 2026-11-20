@@ -25,7 +25,45 @@ def get_config():
     import donfig
     import yaml
 
-    config = donfig.Config("graphblas")
+    class Config(donfig.Config):
+        """donfig Config that rejects silent attribute writes.
+
+        Options are set with ``config.set(name=value)`` (optionally as a
+        ``with config.set(name=value):`` block) and read with ``config[name]``.
+        Plain attribute assignment (``config.name = value``) would otherwise
+        create a dead instance attribute and leave the real option unchanged,
+        so we raise instead.
+        """
+
+        def __init__(self, *args, **kwargs):
+            # Writes are unrestricted until donfig's own __init__ finishes, and
+            # the attributes it set there become the allowlist. Deriving that
+            # list beats hardcoding donfig's internals: a donfig release that
+            # adds or renames a field can't then break attribute access here.
+            object.__setattr__(self, "_initializing", True)
+            super().__init__(*args, **kwargs)
+            object.__setattr__(self, "_donfig_attrs", frozenset(self.__dict__) - {"_initializing"})
+            object.__setattr__(self, "_initializing", False)
+
+        def __setattr__(self, key, value):
+            # An instance built without running __init__ has no allowlist yet,
+            # so stay permissive rather than raising a confusing AttributeError
+            # from the guard.
+            if self.__dict__.get("_initializing", True) or key in self._donfig_attrs:
+                object.__setattr__(self, key, value)
+                return
+            if key in self.config:
+                raise AttributeError(
+                    f"Cannot set config option {key!r} by attribute assignment. "
+                    f"Use `graphblas.config.set({key}=...)` to change it (optionally "
+                    f"in a `with` block for a scoped change) and "
+                    f"`graphblas.config[{key!r}]` to read it."
+                )
+            raise AttributeError(
+                f"Unknown config option {key!r}; known options are {sorted(self.config)}."
+            )
+
+    config = Config("graphblas")
     path = Path(__file__).parent / "graphblas.yaml"
     with path.open() as f:
         defaults = yaml.safe_load(f)
@@ -36,9 +74,14 @@ def get_config():
 config = get_config()
 del get_config
 
+# None until a backend is initialized. Touching a special attribute such as
+# gb.Matrix auto-initializes, as does an explicit init(), and sets this to
+# "suitesparse" or "suitesparse-vanilla". Reading gb.backend is not itself a
+# special-attribute access, so it never triggers initialization.
 backend = None
 _init_params = None
 _SPECIAL_ATTRS = {
+    "MAX_SIZE",  # The maximum size of Vector and Matrix dimensions (GrB_INDEX_MAX + 1)
     "Matrix",
     "Recorder",
     "Scalar",
@@ -48,6 +91,7 @@ _SPECIAL_ATTRS = {
     "core",
     "dtypes",
     "exceptions",
+    "indexbinary",
     "indexunary",
     "io",
     "monoid",
@@ -135,6 +179,9 @@ def _init(backend_arg, blocking, automatic=False):
         # Already initialized with these parameters; nothing more to do
         return
 
+    if backend_arg == "suitesparse":
+        # Checked before anything is initialized, so a bad value changes nothing
+        jit_c_control = _jit_c_control_config()
     backend = backend_arg
     if backend in {"suitesparse", "suitesparse-vanilla"}:
         try:
@@ -195,6 +242,36 @@ def _init(backend_arg, blocking, automatic=False):
     core.ffi = ffi
     core.lib = lib
     core.NULL = ffi.NULL
+    if backend == "suitesparse":
+        from .core.ss.jit_config import _set_jit_c_control_at_init
+
+        _set_jit_c_control_at_init(jit_c_control)
+
+
+_JIT_C_CONTROLS = ("on", "load", "run", "pause", "off")
+
+
+def _jit_c_control_config():
+    """Return ``config["jit_c_control"]``, checked and lowercased, for init (see graphblas.yaml).
+
+    None when it is not set, which means the default ``'run'``. A bad value raises
+    ValueError.
+    """
+    val = config.get("jit_c_control")
+    if val is None:
+        return None
+    # YAML 1.1 reads an unquoted on/off as a bool, so a config file saying
+    # ``jit_c_control: off`` arrives here as False.
+    if val is True or val is False:
+        return "on" if val else "off"
+    if isinstance(val, str) and val.lower() in _JIT_C_CONTROLS:
+        return val.lower()
+    raise ValueError(
+        "Bad value for graphblas.config['jit_c_control'] (or the GRAPHBLAS_JIT_C_CONTROL "
+        f"environment variable): {val!r}. Must be one of: "
+        + ", ".join(repr(x) for x in _JIT_C_CONTROLS)
+        + ", or unset"
+    )
 
 
 # Ideally this is in operator.py, but lives here to avoid circular references
@@ -205,6 +282,10 @@ def _load(name):
     if name in {"Matrix", "Vector", "Scalar", "Recorder"}:
         module = _import_module(f".core.{name.lower()}", __name__)
         globals()[name] = getattr(module, name)
+    elif name == "MAX_SIZE":
+        from .core import lib
+
+        globals()[name] = lib.GrB_INDEX_MAX + 1
     else:
         # Everything else is a module
         globals()[name] = _import_module(f".{name}", __name__)

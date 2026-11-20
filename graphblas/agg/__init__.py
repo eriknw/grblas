@@ -49,19 +49,17 @@ Composite aggregators (require multiple aggregation steps):
     - harmonic_mean
     - root_mean_square
 
-Custom recipes (specific to SuiteSparse:GraphBLAS):
-    - ss.first
-    - ss.last
+Position aggregators:
+    - first
+    - last
     # These don't work with Matrix.reduce_scalar
-    - ss.first_index
-    - ss.last_index
-    - ss.argmin
-    - ss.argmax
+    - first_index
+    - last_index
+    - argmin
+    - argmax
 
-.. deprecated:: 2023.1.0
-    Aggregators ``first``, ``last``, ``first_index``, ``last_index``, ``argmin``, and ``argmax``
-    are deprecated in the ``agg`` namespace such as ``agg.first``. Use them from ``agg.ss``
-    namespace instead such as ``agg.ss.first``. Will be removed in version 2023.9.0 or later.
+With the "suitesparse" backend, the position aggregators are also in ``agg.ss``, such as
+``agg.ss.argmin``.
 
 # Possible aggregators:
 #   - absolute_deviation, sum(abs(x - mean(x))),  sum_absminus(x, mean(x))
@@ -73,29 +71,16 @@ Custom recipes (specific to SuiteSparse:GraphBLAS):
 #   - bxnor monoid: even bits
 #   - bnor monoid: odd bits
 """
-# All items are dynamically added by classes in core/agg.py
+
+# All items are dynamically added by classes in core/operator/agg.py
 # This module acts as a container of Aggregator instances
-_deprecated = {}
 
 
 def __dir__():
-    return globals().keys() | _deprecated.keys() | {"ss"}
+    return globals().keys() | {"ss"}
 
 
 def __getattr__(key):
-    if key in _deprecated:
-        import warnings
-
-        warnings.warn(
-            f"`gb.agg.{key}` is deprecated; please use `gb.agg.ss.{key}` instead. "
-            f"`{key}` is specific to SuiteSparse:GraphBLAS. "
-            f"`gb.agg.{key}` will be removed in version 2023.9.0 or later.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        rv = _deprecated[key]
-        globals()[key] = rv
-        return rv
     if key == "ss":
         from .. import backend
 
@@ -108,7 +93,9 @@ def __getattr__(key):
         ss = import_module(".ss", __name__)
         globals()["ss"] = ss
         return ss
-    raise AttributeError(f"module {__name__!r} has no attribute {key!r}")
+    from ..core.utils import _module_attr_error
+
+    raise _module_attr_error(__name__, key, __dir__())
 
 
 from ..core import operator  # noqa: E402 isort:skip

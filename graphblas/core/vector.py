@@ -1,17 +1,26 @@
 import itertools
-import warnings
 
 import numpy as np
 
 from .. import backend, binary, monoid, select, semiring, unary
-from ..dtypes import _INDEX, FP64, INT64, lookup_dtype, unify
-from ..exceptions import DimensionMismatch, NoValue, check_status
+from ..dtypes import _INDEX, FP64, INT64, UINT64, lookup_dtype, unify
+from ..exceptions import DimensionMismatch, GrB_NO_VALUE, NoValue, check_status, check_status_carg
 from . import _supports_udfs, automethods, ffi, lib, utils
-from .base import BaseExpression, BaseType, _check_mask, call
+from .base import BaseExpression, BaseType, _is_recording, call
 from .descriptor import lookup as descriptor_lookup
-from .expr import _ALL_INDICES, AmbiguousAssignOrExtract, IndexerResolver, Updater
-from .mask import Mask, StructuralMask, ValueMask
-from .operator import UNKNOWN_OPCLASS, find_opclass, get_semiring, get_typed_op, op_from_string
+from .dtypes import _raise_dtype_or_arraylike, _supports_complex
+from .expr import _ALL_INDICES, AmbiguousAssignOrExtract, IndexerResolver, InfixExprBase, Updater
+from .literals import _literal_operand, _literal_store_dtype, _weak_builtin_literal_dtype
+from .mask import Mask, StructuralMask, ValueMask, _check_mask
+from .operator import (
+    UNKNOWN_OPCLASS,
+    _get_typed_op_from_exprs,
+    find_opclass,
+    get_semiring,
+    get_typed_op,
+    op_from_string,
+)
+from .operator.select import _value_select_in_own_type
 from .scalar import (
     _COMPLETE,
     _MATERIALIZE,
@@ -20,10 +29,18 @@ from .scalar import (
     ScalarIndexExpr,
     _as_scalar,
     _scalar_index,
+    _union_default,
+)
+from .udt import (
+    _cast_for_store,
+    _element_shapes_differ,
+    _ewise_add_cast_error,
+    _ewise_add_needs_cast,
 )
 from .utils import (
     _CArray,
     _Pointer,
+    check_element_shape,
     class_property,
     ints_to_numpy_buffer,
     normalize_values,
@@ -36,6 +53,18 @@ if backend == "suitesparse":
     from .ss.vector import ss
 
 ffi_new = ffi.new
+
+# Single-element fast paths: `v[i] = x`, `i in v` and `v.get(i)`, and their Matrix
+# versions, call GrB_*_setElement or GrB_*_extractElement directly, without building an
+# expression, an Updater or a Scalar, which makes them more than ten times faster. They
+# take only int and np.integer indices, not bool, as parse_index does. A UDT (whose values
+# Scalar.value converts with numpy), an active Recorder (which must record the call), and
+# anything else (a slice, a 0-d array index, options) take the full path, with its errors.
+#
+# These are the Python number types the setElement fast paths store, whose dtype inference
+# and cffi conversion match _assign_element's. Without complex support a complex value is
+# a UDT, which the full assign path refuses with DomainMismatch.
+_SET_ELEMENT_TYPES = (int, float, bool, complex) if _supports_complex else (int, float, bool)
 
 
 # Custom recipes
@@ -61,13 +90,13 @@ def _v_union_m(updater, left, right, left_default, right_default, op):
     updater << temp.ewise_union(right, op, left_default=left_default, right_default=right_default)
 
 
-def _v_union_v(updater, left, right, left_default, right_default, op, dtype):
+def _v_union_v(updater, left, right, left_default, right_default, op):
     mask = updater.kwargs.get("mask")
     opts = updater.opts
-    new_left = left.dup(dtype, clear=True)
+    new_left = left.dup(op.type, clear=True)
     new_left(mask=mask, **opts) << binary.second(right, left_default)
     new_left(mask=mask, **opts) << binary.first(left | new_left)
-    new_right = right.dup(dtype, clear=True)
+    new_right = right.dup(op.type2, clear=True)
     new_right(mask=mask, **opts) << binary.second(left, right_default)
     new_right(mask=mask, **opts) << binary.first(right | new_right)
     updater << op(new_left & new_right)
@@ -93,8 +122,13 @@ def _select_mask(updater, obj, mask):
         updater << obj.dup(mask=mask)
 
 
+def _abs_type(dtype):
+    return dtype if dtype.np_type.kind == "c" else FP64
+
+
 def _isclose_recipe(self, other, rel_tol, abs_tol, **opts):
-    #  x == y or abs(x - y) <= max(rel_tol * max(abs(x), abs(y)), abs_tol)
+    #  x == y or abs(x - y) <= max(rel_tol * max(abs(x), abs(y)), abs_tol), except that
+    #  an infinity is close only to itself
     isequal = self.ewise_mult(other, binary.eq).new(bool, name="isclose", **opts)
     if isequal._nvals != self._nvals:
         return False
@@ -107,23 +141,38 @@ def _isclose_recipe(self, other, rel_tol, abs_tol, **opts):
     # So we can use structural mask below
     isequal(**opts) << select.value(isequal == True)  # noqa: E712
 
-    # abs(x)
-    x = self.apply(unary.abs).new(FP64, mask=~isequal.S, **opts)
-    # abs(y)
-    y = other.apply(unary.abs).new(FP64, mask=~isequal.S, **opts)
+    # abs(x) and abs(y), in the type x - y is in below, or in FP64 for a real type:
+    # abs wraps at an integer type's minimum
+    abs_type = _abs_type(unify(self.dtype, other.dtype))
+    x = self.apply(unary.abs[abs_type]).new(FP64, mask=~isequal.S, **opts)
+    y = other.apply(unary.abs[abs_type]).new(FP64, mask=~isequal.S, **opts)
     # max(abs(x), abs(y))
     x(**opts) << x.ewise_mult(y, binary.max)
     max_x_y = x
+    # As in math.isclose, an infinity is close only to itself, and those are equal
+    if max_x_y.ndim == 1:
+        biggest = max_x_y.reduce(monoid.max, allow_empty=False).new(**opts).value
+    else:
+        biggest = max_x_y.reduce_scalar(monoid.max, allow_empty=False).new(**opts).value
+    if biggest == np.inf:
+        return False
     # rel_tol * max(abs(x), abs(y))
     max_x_y(**opts) << max_x_y.apply(binary.times, rel_tol)
     # max(rel_tol * max(abs(x), abs(y)), abs_tol)
     max_x_y(**opts) << max_x_y.apply(binary.max, abs_tol)
 
-    # x - y
-    y(~isequal.S, replace=True, **opts) << self.ewise_mult(other, binary.minus)
-    abs_x_y = y
     # abs(x - y)
-    abs_x_y(**opts) << abs_x_y.apply(unary.abs)
+    if unify(self.dtype, other.dtype).np_type.kind in "iu":
+        # x - y wraps in an integer type, and the difference may not fit it. It fits
+        # UINT64, where max(x, y) and min(x, y) convert modulo 2**64.
+        hi = self.ewise_mult(other, binary.max).new(UINT64, mask=~isequal.S, **opts)
+        lo = self.ewise_mult(other, binary.min).new(UINT64, mask=~isequal.S, **opts)
+        y(~isequal.S, replace=True, **opts) << hi.ewise_mult(lo, binary.minus)
+    else:
+        # abs before storing in y, whose FP64 would keep only a complex number's real part
+        diff = self.ewise_mult(other, binary.minus).new(mask=~isequal.S, **opts)
+        y(~isequal.S, replace=True, **opts) << diff.apply(unary.abs)
+    abs_x_y = y
 
     # abs(x - y) <= max(rel_tol * max(abs(x), abs(y)), abs_tol)
     isequal(**opts) << abs_x_y.ewise_mult(max_x_y, binary.le)
@@ -143,23 +192,25 @@ class Vector(BaseType):
         Size of the Vector.
     name : str, optional
         Name to give the Vector. This will be displayed in the ``__repr__``.
+
     """
 
-    __slots__ = "_size", "_parent", "ss"
+    __slots__ = "_size", "_parent"
     ndim = 1
     _name_counter = itertools.count()
 
     def __new__(cls, dtype=FP64, size=0, *, name=None):
         self = object.__new__(cls)
-        self.dtype = lookup_dtype(dtype)
+        try:
+            self.dtype = lookup_dtype(dtype)
+        except (ValueError, TypeError) as exc:
+            _raise_dtype_or_arraylike("Vector", dtype, exc)
         size = _as_scalar(size, _INDEX, is_cscalar=True)
         self.name = f"v_{next(Vector._name_counter)}" if name is None else name
         self.gb_obj = ffi_new("GrB_Vector*")
         call("GrB_Vector_new", [_Pointer(self), self.dtype, size])
         self._size = size.value
         self._parent = None
-        if backend == "suitesparse":
-            self.ss = ss(self)
         return self
 
     @classmethod
@@ -170,8 +221,6 @@ class Vector(BaseType):
         self.dtype = dtype
         self._size = size
         self._parent = parent
-        if backend == "suitesparse":
-            self.ss = ss(self)
         return self
 
     def __del__(self):
@@ -259,6 +308,7 @@ class Vector(BaseType):
         Examples
         --------
             >>> del v[1:-1]
+
         """
         del Updater(self, opts=opts)[keys]
 
@@ -273,6 +323,7 @@ class Vector(BaseType):
         .. code-block:: python
 
             sub_v = v[[1, 3, 5]].new()
+
         """
         resolved_indexes = IndexerResolver(self, keys)
         shape = resolved_indexes.shape
@@ -292,7 +343,34 @@ class Vector(BaseType):
 
             # This makes a dense iso-value vector
             v[:] = 1
+
         """
+        # Fast path; see _SET_ELEMENT_TYPES. An int beyond INT64 takes the full path,
+        # which types it as the vector's dtype (``uint64_vec[i] = 2**63``; see
+        # literals._literal_store_dtype).
+        if (
+            not opts
+            and type(expr) in _SET_ELEMENT_TYPES
+            and (type(expr) is not int or -(2**63) <= expr < 2**63)
+            and (type(keys) is int or isinstance(keys, np.integer))
+            and not self.dtype._is_udt
+            and not _is_recording()
+        ):
+            idx = keys.__index__()
+            size = self._size
+            if idx < 0:
+                idx += size
+            if idx < 0 or idx >= size:
+                raise IndexError(f"Index out of range: index={keys}, size={size}")
+            vdtype = lookup_dtype(type(expr), expr)
+            cvalue = ffi_new(f"{vdtype.c_type}*")
+            cvalue[0] = expr  # cffi coercion, identical to the Scalar.value setter
+            err_code = utils.libget(f"GrB_Vector_setElement_{vdtype.name}")(
+                self.gb_obj[0], cvalue[0], idx
+            )
+            if err_code:
+                check_status_carg(err_code, "Vector", self.gb_obj[0])
+            return
         Updater(self, opts=opts)[keys] = expr
 
     def __contains__(self, index):
@@ -304,7 +382,30 @@ class Vector(BaseType):
 
             # Check if v[15] is non-empty
             15 in v
+
         """
+        # Fast path; see _SET_ELEMENT_TYPES. An index out of range takes the full
+        # path, which raises the IndexError.
+        if (
+            (type(index) is int or isinstance(index, np.integer))
+            and not self.dtype._is_udt
+            and not _is_recording()
+        ):
+            idx = index.__index__()
+            size = self._size
+            if idx < 0:
+                idx += size
+            if 0 <= idx < size:
+                dtype = self.dtype
+                res = ffi_new(f"{dtype.c_type}*")
+                err_code = utils.libget(f"GrB_Vector_extractElement_{dtype.name}")(
+                    res, self.gb_obj[0], idx
+                )
+                if err_code:
+                    if err_code == GrB_NO_VALUE:
+                        return False
+                    check_status_carg(err_code, "Vector", self.gb_obj[0])
+                return True
         extractor = self[index]
         if not extractor._is_scalar:
             raise TypeError(
@@ -324,7 +425,7 @@ class Vector(BaseType):
             size = ffi_new("size_t*")
             check_status(lib.GxB_Vector_memoryUsage(size, self.gb_obj[0]), self)
             return size[0] + object.__sizeof__(self)
-        raise TypeError("Unable to get size of Vector with backend: {backend}")
+        raise TypeError(f"Unable to get size of Vector with backend: {backend}")
 
     def isequal(self, other, *, check_dtype=False, **opts):
         """Check for exact equality (same size, same structure).
@@ -333,19 +434,27 @@ class Vector(BaseType):
         ----------
         other : Vector
             The vector to compare against
-        check_dtypes : bool, default=False
+        check_dtype : bool, default=False
             If True, also checks that dtypes match
 
         Returns
         -------
         bool
 
+        Notes
+        -----
+        Elements of array UDTs must have the same shape, as in ``np.array_equal``,
+        except that leading axes of length 1 are ignored; ``==`` broadcasts instead.
+
         See Also
         --------
         :meth:`isclose` : For equality check of floating point dtypes
+
         """
         other = self._expect_type(other, Vector, within="isequal", argname="other")
         if check_dtype and self.dtype != other.dtype:
+            return False
+        if _element_shapes_differ(self.dtype, other.dtype):
             return False
         if self._size != other._size:
             return False
@@ -369,7 +478,8 @@ class Vector(BaseType):
     def isclose(self, other, *, rel_tol=1e-7, abs_tol=0.0, check_dtype=False, **opts):
         """Check for approximate equality (including same size and same structure).
 
-        Equivalent to: ``abs(a-b) <= max(rel_tol * max(abs(a), abs(b)), abs_tol)``.
+        Equivalent to: ``abs(a-b) <= max(rel_tol * max(abs(a), abs(b)), abs_tol)``,
+        except that, as in ``math.isclose``, an infinity is close only to itself.
 
         Parameters
         ----------
@@ -385,6 +495,7 @@ class Vector(BaseType):
         Returns
         -------
         bool
+
         """
         other = self._expect_type(other, Vector, within="isclose", argname="other")
         if check_dtype and self.dtype != other.dtype:
@@ -410,7 +521,7 @@ class Vector(BaseType):
     def size(self):
         """Size of the Vector."""
         scalar = _scalar_index("s_size")
-        call("GrB_Vector_size", [_Pointer(scalar), self])
+        call("GrB_Vector_size", [_Pointer(scalar, exc_arg=self), self])
         return scalar.gb_obj[0]
 
     @property
@@ -422,7 +533,7 @@ class Vector(BaseType):
     def nvals(self):
         """Number of non-empty values in the Vector."""
         scalar = _scalar_index("s_nvals")
-        call("GrB_Vector_nvals", [_Pointer(scalar), self])
+        call("GrB_Vector_nvals", [_Pointer(scalar, exc_arg=self), self])
         return scalar.gb_obj[0]
 
     @property
@@ -449,36 +560,6 @@ class Vector(BaseType):
         call("GrB_Vector_resize", [self, size])
         self._size = size.value
 
-    def to_values(self, dtype=None, *, indices=True, values=True, sort=True):
-        """Extract the indices and values as a 2-tuple of numpy arrays.
-
-        .. deprecated:: 2022.11.0
-            ``Vector.to_values`` will be removed in a future release.
-            Use ``Vector.to_coo`` instead. Will be removed in version 2023.9.0 or later
-
-        Parameters
-        ----------
-        dtype :
-            Requested dtype for the output values array.
-        indices :bool, default=True
-            Whether to return indices; will return ``None`` for indices if ``False``
-        values : bool, default=True
-            Whether to return values; will return ``None`` for values if ``False``
-        sort : bool, default=True
-            Whether to require sorted indices.
-
-        Returns
-        -------
-        np.ndarray[dtype=uint64] : Indices
-        np.ndarray : Values
-        """
-        warnings.warn(
-            "`Vector.to_values(...)` is deprecated; please use `Vector.to_coo(...)` instead.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return self.to_coo(dtype, indices=indices, values=values, sort=sort)
-
     def to_coo(self, dtype=None, *, indices=True, values=True, sort=True):
         """Extract the indices and values as a 2-tuple of numpy arrays.
 
@@ -486,7 +567,7 @@ class Vector(BaseType):
         ----------
         dtype :
             Requested dtype for the output values array.
-        indices :bool, default=True
+        indices : bool, default=True
             Whether to return indices; will return ``None`` for indices if ``False``
         values : bool, default=True
             Whether to return values; will return ``None`` for values if ``False``
@@ -503,6 +584,7 @@ class Vector(BaseType):
         -------
         np.ndarray[dtype=uint64] : Indices
         np.ndarray : Values
+
         """
         if sort and backend == "suitesparse":
             self.wait()  # sort in SS
@@ -544,12 +626,11 @@ class Vector(BaseType):
         """
         # TODO: accept `dtype` keyword to match the dtype of `values`?
         indices = ints_to_numpy_buffer(indices, np.uint64, name="indices")
-        values, dtype = values_to_numpy_buffer(values, self.dtype)
+        values, _dtype = values_to_numpy_buffer(values, self.dtype)
         n = values.shape[0]
         if indices.size != n:
-            raise ValueError(
-                f"`indices` and `values` lengths must match: {indices.size} != {values.size}"
-            )
+            raise ValueError(f"`indices` and `values` lengths must match: {indices.size} != {n}")
+        check_element_shape(values, self.dtype, 1)
         if clear:
             self.clear()
         if size is not None:
@@ -602,13 +683,18 @@ class Vector(BaseType):
         Returns
         -------
         Vector
+
         """
         if dtype is not None or mask is not None or clear:
             if dtype is None:
                 dtype = self.dtype
             rv = Vector(dtype, size=self._size, name=name)
             if not clear:
-                rv(mask=mask, **opts)[...] = self
+                if rv.dtype._is_udt or self.dtype._is_udt:
+                    # ``<<``, not assign: a UDT of another type casts in one pass.
+                    rv(mask=mask, **opts) << self
+                else:
+                    rv(mask=mask, **opts)[...] = self
         else:
             if opts:
                 # Ignore opts for now
@@ -624,14 +710,13 @@ class Vector(BaseType):
         ----------
         k : int
             Off-diagonal offset in the Matrix.
-        dtype :
-            Data type of the new Matrix. Normal typecasting rules apply.
         name : str, optional
             Name to give the new Matrix.
 
         Returns
         -------
         :class:`~graphblas.Matrix`
+
         """
         from .matrix import Matrix
 
@@ -656,6 +741,7 @@ class Vector(BaseType):
         Use wait to force completion of the Vector.
 
         Has no effect in `blocking mode <../user_guide/init.html#graphblas-modes>`__.
+
         """
         how = how.lower()
         if how == "materialize":
@@ -680,7 +766,30 @@ class Vector(BaseType):
         Returns
         -------
         Python scalar
+
         """
+        # Fast path; see _SET_ELEMENT_TYPES.
+        if (
+            (type(index) is int or isinstance(index, np.integer))
+            and not self.dtype._is_udt
+            and not _is_recording()
+        ):
+            idx = index.__index__()
+            size = self._size
+            if idx < 0:
+                idx += size
+            if idx < 0 or idx >= size:
+                raise IndexError(f"Index out of range: index={index}, size={size}")
+            dtype = self.dtype
+            res = ffi_new(f"{dtype.c_type}*")
+            err_code = utils.libget(f"GrB_Vector_extractElement_{dtype.name}")(
+                res, self.gb_obj[0], idx
+            )
+            if err_code:
+                if err_code == GrB_NO_VALUE:
+                    return default
+                check_status_carg(err_code, "Vector", self.gb_obj[0])
+            return res[0]
         expr = self[index]
         if expr._is_scalar:
             rv = expr.new().value
@@ -691,45 +800,13 @@ class Vector(BaseType):
         )
 
     @classmethod
-    def from_values(cls, indices, values, dtype=None, *, size=None, dup_op=None, name=None):
-        """Create a new Vector from indices and values.
-
-        .. deprecated:: 2022.11.0
-            ``Vector.from_values`` will be removed in a future release.
-            Use ``Vector.from_coo`` instead. Will be removed in version 2023.9.0 or later
-
-        Parameters
-        ----------
-        indices : list or np.ndarray
-            Vector indices.
-        values : list or np.ndarray or scalar
-            List of values. If a scalar is provided, all values will be set to this single value.
-        dtype :
-            Data type of the Vector. If not provided, the values will be inspected
-            to choose an appropriate dtype.
-        size : int, optional
-            Size of the Vector. If not provided, ``size`` is computed from
-            the maximum index found in ``indices``.
-        dup_op : BinaryOp, optional
-            Function used to combine values if duplicate indices are found.
-            Leaving ``dup_op=None`` will raise an error if duplicates are found.
-        name : str, optional
-            Name to give the Vector.
-
-        Returns
-        -------
-        Vector
-        """
-        warnings.warn(
-            "`Vector.from_values(...)` is deprecated; please use `Vector.from_coo(...)` instead.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return cls.from_coo(indices, values, dtype, size=size, dup_op=dup_op, name=name)
-
-    @classmethod
     def from_coo(cls, indices, values=1.0, dtype=None, *, size=None, dup_op=None, name=None):
         """Create a new Vector from indices and values.
+
+        .. warning::
+            When ``size`` is omitted, it is inferred from the largest index, so
+            trailing empty positions are dropped. Pass ``size`` explicitly to
+            pin the length.
 
         Parameters
         ----------
@@ -759,6 +836,7 @@ class Vector(BaseType):
         Returns
         -------
         Vector
+
         """
         indices = ints_to_numpy_buffer(indices, np.uint64, name="indices")
         values, dtype = values_to_numpy_buffer(values, dtype, subarray_after=1)
@@ -778,7 +856,8 @@ class Vector(BaseType):
             if backend == "suitesparse":
                 w.ss.build_scalar(indices, values.tolist())
             else:
-                w.build(indices, np.broadcast_to(values, indices.size), dup_op=binary.any)
+                values = np.broadcast_to(values, (indices.size, *dtype.np_type.shape))
+                w.build(indices, values, dup_op=binary.any)
         else:
             # This needs to be the original data to get proper error messages
             w.build(indices, values, dup_op=dup_op)
@@ -816,10 +895,11 @@ class Vector(BaseType):
         Returns
         -------
         Vector
+
         """
         if isinstance(pairs, np.ndarray):
             raise TypeError("pairs as NumPy array is not supported; use `Vector.from_coo` instead")
-        unzipped = list(zip(*pairs))
+        unzipped = list(zip(*pairs, strict=True))
         if len(unzipped) == 2:
             indices, values = unzipped
         elif not unzipped:
@@ -847,10 +927,8 @@ class Vector(BaseType):
         ----------
         value : scalar
             Scalar value used to fill the Vector.
-        nrows : int
-            Number of rows.
-        ncols : int
-            Number of columns.
+        size : int
+            Size of the Vector.
         dtype : DataType, optional
             Data type of the Vector. If not provided, the scalar value will be
             inspected to choose an appropriate dtype.
@@ -867,6 +945,7 @@ class Vector(BaseType):
         Returns
         -------
         Vector
+
         """
         if type(value) is not Scalar:
             try:
@@ -919,6 +998,7 @@ class Vector(BaseType):
         Returns
         -------
         Vector
+
         """
         values, dtype = values_to_numpy_buffer(values, dtype, subarray_after=1)
         if values.ndim == 0:
@@ -930,6 +1010,7 @@ class Vector(BaseType):
             raise ValueError("A >1d array is required to create a dense Vector with subdtype")
         if values.ndim > 1 and dtype.np_type.subdtype is None:
             raise ValueError(f"values array must be 1d to create dense Vector with dtype {dtype}")
+        check_element_shape(values, dtype, 1)
         if backend == "suitesparse":
             rv = cls.ss.import_full(values, dtype=dtype, name=name)
         else:
@@ -967,6 +1048,7 @@ class Vector(BaseType):
         Returns
         -------
         np.ndarray
+
         """
         if fill_value is None or self._nvals == self._size:
             if self._nvals != self._size:
@@ -975,14 +1057,15 @@ class Vector(BaseType):
                 )
             if backend == "suitesparse":
                 info = self.ss.export("full")
-                return normalize_values(self, info["values"], dtype, self._size, info["is_iso"])
+                return normalize_values(self, info["values"], dtype, (self._size,), info["is_iso"])
             return self.to_coo(dtype, indices=False)[1]
 
         if dtype is None and not self.dtype._is_udt:
             # dtype of fill_value can upcast the dtype
             if type(fill_value) is not Scalar:
                 try:
-                    fill_value = Scalar.from_value(fill_value, is_cscalar=None, name="")
+                    dtype = _weak_builtin_literal_dtype(self.dtype, fill_value)
+                    fill_value = Scalar.from_value(fill_value, dtype, is_cscalar=None, name="")
                 except TypeError:
                     fill_value = self._expect_type(
                         fill_value,
@@ -1037,25 +1120,60 @@ class Vector(BaseType):
 
             # Functional syntax
             w << monoid.max(u | v)
+
         """
+        return self._ewise_add(other, op)
+
+    def _ewise_add(self, other, op=monoid.plus, is_infix=False):
         from .matrix import Matrix, MatrixExpression, TransposedMatrix
 
         method_name = "ewise_add"
-        other = self._expect_type(
-            other, (Vector, Matrix, TransposedMatrix), within=method_name, argname="other", op=op
-        )
-        op = get_typed_op(op, self.dtype, other.dtype, kind="binary")
-        # Per the spec, op may be a semiring, but this is weird, so don't.
-        self._expect_op(op, ("BinaryOp", "Monoid"), within=method_name, argname="op")
-        if other.ndim == 2:
-            # Broadcast columnwise from the left
-            if other._nrows != self._size:
-                # Check this before we compute a possibly large matrix below
+        if is_infix:
+            from .infix import MatrixEwiseAddExpr, VectorEwiseAddExpr
+
+            other = self._expect_type(
+                other,
+                (Vector, Matrix, TransposedMatrix, MatrixEwiseAddExpr, VectorEwiseAddExpr),
+                within=method_name,
+                argname="other",
+                op=op,
+            )
+            op = _get_typed_op_from_exprs(op, self, other, kind="binary")
+            # Per the spec, op may be a semiring, but this is weird, so don't.
+            self._expect_op(op, ("BinaryOp", "Monoid"), within=method_name, argname="op")
+            if isinstance(self, VectorEwiseAddExpr):
+                self = op(self).new()
+            if isinstance(other, InfixExprBase):
+                other = op(other).new()
+        else:
+            other = self._expect_type(
+                other,
+                (Vector, Matrix, TransposedMatrix),
+                within=method_name,
+                argname="other",
+                op=op,
+            )
+            op = get_typed_op(op, self.dtype, other.dtype, kind="binary")
+            # Per the spec, op may be a semiring, but this is weird, so don't.
+            self._expect_op(op, ("BinaryOp", "Monoid"), within=method_name, argname="op")
+
+        if other.ndim == 2 and other._nrows != self._size:
+            # Broadcast columnwise from the left. Check this before we compute a
+            # possibly large matrix below.
+            raise DimensionMismatch(
+                "Dimensions not compatible for broadcasting Vector from the left "
+                f"to columns of Matrix in {method_name}.  Matrix.nrows (={other._nrows}) "
+                f"must equal Vector.size (={self._size})."
+            )
+        if _ewise_add_needs_cast(op, self.dtype, other.dtype):
+            # GraphBLAS would report the UDT cast before the sizes.
+            if other.ndim == 1 and self._size != other._size:
                 raise DimensionMismatch(
-                    "Dimensions not compatible for broadcasting Vector from the left "
-                    f"to columns of Matrix in {method_name}.  Matrix.nrows (={other._nrows}) "
-                    f"must equal Vector.size (={self._size})."
+                    f"Vector sizes must match in {method_name}: {self._size} and {other._size}"
                 )
+            raise _ewise_add_cast_error(op, self.dtype, other.dtype)
+
+        if other.ndim == 2:
             return MatrixExpression(
                 method_name,
                 None,
@@ -1102,16 +1220,42 @@ class Vector(BaseType):
 
             # Functional syntax
             w << binary.gt(u & v)
+
         """
+        return self._ewise_mult(other, op)
+
+    def _ewise_mult(self, other, op=binary.times, is_infix=False):
         from .matrix import Matrix, MatrixExpression, TransposedMatrix
 
         method_name = "ewise_mult"
-        other = self._expect_type(
-            other, (Vector, Matrix, TransposedMatrix), within=method_name, argname="other", op=op
-        )
-        op = get_typed_op(op, self.dtype, other.dtype, kind="binary")
-        # Per the spec, op may be a semiring, but this is weird, so don't.
-        self._expect_op(op, ("BinaryOp", "Monoid"), within=method_name, argname="op")
+        if is_infix:
+            from .infix import MatrixEwiseMultExpr, VectorEwiseMultExpr
+
+            other = self._expect_type(
+                other,
+                (Vector, Matrix, TransposedMatrix, MatrixEwiseMultExpr, VectorEwiseMultExpr),
+                within=method_name,
+                argname="other",
+                op=op,
+            )
+            op = _get_typed_op_from_exprs(op, self, other, kind="binary")
+            # Per the spec, op may be a semiring, but this is weird, so don't.
+            self._expect_op(op, ("BinaryOp", "Monoid"), within=method_name, argname="op")
+            if isinstance(self, VectorEwiseMultExpr):
+                self = op(self).new()
+            if isinstance(other, InfixExprBase):
+                other = op(other).new()
+        else:
+            other = self._expect_type(
+                other,
+                (Vector, Matrix, TransposedMatrix),
+                within=method_name,
+                argname="other",
+                op=op,
+            )
+            op = get_typed_op(op, self.dtype, other.dtype, kind="binary")
+            # Per the spec, op may be a semiring, but this is weird, so don't.
+            self._expect_op(op, ("BinaryOp", "Monoid"), within=method_name, argname="op")
         if other.ndim == 2:
             # Broadcast columnwise from the left
             if other._nrows != self._size:
@@ -1170,52 +1314,60 @@ class Vector(BaseType):
 
             # Functional syntax
             w << binary.div(u | v, left_default=1, right_default=1)
+
         """
+        return self._ewise_union(other, op, left_default, right_default)
+
+    def _ewise_union(self, other, op, left_default, right_default, is_infix=False):
         from .matrix import Matrix, MatrixExpression, TransposedMatrix
 
         method_name = "ewise_union"
-        other = self._expect_type(
-            other, (Vector, Matrix, TransposedMatrix), within=method_name, argname="other", op=op
-        )
-        dtype = self.dtype if self.dtype._is_udt else None
-        if type(left_default) is not Scalar:
-            try:
-                left = Scalar.from_value(
-                    left_default, dtype, is_cscalar=False, name=""  # pragma: is_grbscalar
-                )
-            except TypeError:
-                left = self._expect_type(
-                    left_default,
-                    Scalar,
-                    within=method_name,
-                    keyword_name="left_default",
-                    extra_message="Literal scalars also accepted.",
-                    op=op,
-                )
+        if is_infix:
+            from .infix import MatrixEwiseAddExpr, VectorEwiseAddExpr
+
+            other = self._expect_type(
+                other,
+                (Vector, Matrix, TransposedMatrix, MatrixEwiseAddExpr, VectorEwiseAddExpr),
+                within=method_name,
+                argname="other",
+                op=op,
+            )
+            temp_op = _get_typed_op_from_exprs(op, self, other, kind="binary")
         else:
-            left = _as_scalar(left_default, dtype, is_cscalar=False)  # pragma: is_grbscalar
-        if type(right_default) is not Scalar:
-            try:
-                right = Scalar.from_value(
-                    right_default, dtype, is_cscalar=False, name=""  # pragma: is_grbscalar
-                )
-            except TypeError:
-                right = self._expect_type(
-                    right_default,
-                    Scalar,
-                    within=method_name,
-                    keyword_name="right_default",
-                    extra_message="Literal scalars also accepted.",
-                    op=op,
-                )
+            other = self._expect_type(
+                other,
+                (Vector, Matrix, TransposedMatrix),
+                within=method_name,
+                argname="other",
+                op=op,
+            )
+            temp_op = get_typed_op(op, self.dtype, other.dtype, kind="binary")
+
+        left = _union_default(self, left_default, temp_op.type, op, "left_default")
+        right = _union_default(self, right_default, temp_op.type2, op, "right_default")
+
+        if is_infix:
+            op1 = _get_typed_op_from_exprs(op, self, right, kind="binary")
+            op2 = _get_typed_op_from_exprs(op, left, other, kind="binary")
         else:
-            right = _as_scalar(right_default, dtype, is_cscalar=False)  # pragma: is_grbscalar
-        scalar_dtype = unify(left.dtype, right.dtype)
-        nonscalar_dtype = unify(self.dtype, other.dtype)
-        op = get_typed_op(op, scalar_dtype, nonscalar_dtype, is_left_scalar=True, kind="binary")
+            op1 = get_typed_op(op, self.dtype, right.dtype, kind="binary")
+            op2 = get_typed_op(op, left.dtype, other.dtype, kind="binary")
+        if op1 is not op2:
+            left_dtype = unify(op1.type, op2.type, is_right_scalar=True)
+            right_dtype = unify(op1.type2, op2.type2, is_left_scalar=True)
+            op = get_typed_op(op, left_dtype, right_dtype, kind="binary")
+        else:
+            op = op1
         self._expect_op(op, ("BinaryOp", "Monoid"), within=method_name, argname="op")
         if op.opclass == "Monoid":
             op = op.binaryop
+
+        if is_infix:
+            if isinstance(self, VectorEwiseAddExpr):
+                self = op(self, left_default=left, right_default=right).new()
+            if isinstance(other, InfixExprBase):
+                other = op(other, left_default=left, right_default=right).new()
+
         expr_repr = "{0.name}.{method_name}({2.name}, {op}, {1._expr_name}, {3._expr_name})"
         if other.ndim == 2:
             # Broadcast columnwise from the left
@@ -1243,11 +1395,10 @@ class Vector(BaseType):
                 expr_repr=expr_repr,
             )
         else:
-            dtype = unify(scalar_dtype, nonscalar_dtype, is_left_scalar=True)
             expr = VectorExpression(
                 method_name,
                 None,
-                [self, left, other, right, _v_union_v, (self, other, left, right, op, dtype)],
+                [self, left, other, right, _v_union_v, (self, other, left, right, op)],
                 expr_repr=expr_repr,
                 size=self._size,
                 op=op,
@@ -1266,7 +1417,7 @@ class Vector(BaseType):
 
         Parameters
         ----------
-        other: Matrix
+        other : Matrix
             The matrix on the right side in the computation
         op : :class:`~graphblas.core.operator.Semiring`
             Semiring used in the computation
@@ -1284,15 +1435,37 @@ class Vector(BaseType):
 
             # Functional syntax
             C << semiring.min_plus(v @ A)
+
         """
+        return self._vxm(other, op)
+
+    def _vxm(self, other, op=semiring.plus_times, is_infix=False):
         from .matrix import Matrix, TransposedMatrix
 
         method_name = "vxm"
-        other = self._expect_type(
-            other, (Matrix, TransposedMatrix), within=method_name, argname="other", op=op
-        )
-        op = get_typed_op(op, self.dtype, other.dtype, kind="semiring")
-        self._expect_op(op, "Semiring", within=method_name, argname="op")
+        if is_infix:
+            from .infix import MatrixMatMulExpr, VectorMatMulExpr
+
+            other = self._expect_type(
+                other,
+                (Matrix, TransposedMatrix, MatrixMatMulExpr),
+                within=method_name,
+                argname="other",
+                op=op,
+            )
+            op = _get_typed_op_from_exprs(op, self, other, kind="semiring")
+            self._expect_op(op, "Semiring", within=method_name, argname="op")
+            if isinstance(self, VectorMatMulExpr):
+                self = op(self).new()
+            if isinstance(other, MatrixMatMulExpr):
+                other = op(other).new()
+        else:
+            other = self._expect_type(
+                other, (Matrix, TransposedMatrix), within=method_name, argname="other", op=op
+            )
+            op = get_typed_op(op, self.dtype, other.dtype, kind="semiring")
+            self._expect_op(op, "Semiring", within=method_name, argname="op")
+
         expr = VectorExpression(
             method_name,
             "GrB_vxm",
@@ -1342,15 +1515,22 @@ class Vector(BaseType):
 
             # Functional syntax
             w << op.abs(v)
+
         """
         method_name = "apply"
+        right_literal = None
         extra_message = (
-            "apply only accepts UnaryOp with no scalars or BinaryOp with `left` or `right` scalar"
+            "apply only accepts UnaryOp with no scalars or BinaryOp with `left` or `right` scalar "
             "or IndexUnaryOp with `right` thunk."
         )
         if isinstance(op, str):
             op = op_from_string(op)
         op, opclass = find_opclass(op)
+        if opclass == "Monoid" and self.dtype._is_udt:
+            # Applying a Monoid applies its BinaryOp. Typing it as that op lets a
+            # literal promote as it would with the BinaryOp, where a Monoid takes
+            # one type and would need the literal converted into the UDT.
+            op, opclass = op.binaryop, "BinaryOp"
         if opclass in {"IndexUnaryOp", "SelectOp"}:
             # Provide default value for index unary
             if right is None:
@@ -1372,7 +1552,7 @@ class Vector(BaseType):
             expr_repr = None
         elif right is None:
             if type(left) is not Scalar:
-                dtype = self.dtype if self.dtype._is_udt else None
+                left, dtype = _literal_operand(self.dtype, left, op, left=True)
                 try:
                     left = Scalar.from_value(left, dtype, is_cscalar=None, name="")
                 except TypeError:
@@ -1408,7 +1588,8 @@ class Vector(BaseType):
             expr_repr = "{1.name}.apply({op}, left={0._expr_name})"
         elif left is None:
             if type(right) is not Scalar:
-                dtype = self.dtype if (self.dtype._is_udt and not op.is_positional) else None
+                right_literal = right
+                right, dtype = _literal_operand(self.dtype, right, op)
                 try:
                     right = Scalar.from_value(right, dtype, is_cscalar=None, name="")
                 except TypeError:
@@ -1451,7 +1632,7 @@ class Vector(BaseType):
             expr_repr = "{0.name}.apply({op}, right={1._expr_name})"
         else:
             raise TypeError("Cannot provide both `left` and `right` to apply")
-        return VectorExpression(
+        expr = VectorExpression(
             method_name,
             cfunc_name,
             args,
@@ -1459,6 +1640,8 @@ class Vector(BaseType):
             expr_repr=expr_repr,
             size=self._size,
         )
+        expr._right_literal = right_literal
+        return expr
 
     def select(self, op, thunk=None):
         """Create a new Vector by applying ``op`` to each element of the Vector and keeping
@@ -1487,6 +1670,7 @@ class Vector(BaseType):
 
             # Functional syntax
             w << select.value(v >= 1)
+
         """
         method_name = "select"
         if isinstance(op, str):
@@ -1523,8 +1707,10 @@ class Vector(BaseType):
 
         if thunk is None:
             thunk = False  # most basic form of 0 when unifying dtypes
+        given = thunk
         if type(thunk) is not Scalar:
-            dtype = self.dtype if (self.dtype._is_udt and not op.is_positional) else None
+            # With a UDT, the thunk becomes an element of it, so it must fit, as in apply.
+            thunk, dtype = _literal_operand(self.dtype, thunk, op)
             try:
                 thunk = Scalar.from_value(thunk, dtype, is_cscalar=None, name="")
             except TypeError:
@@ -1537,6 +1723,7 @@ class Vector(BaseType):
                     op=op,
                 )
         op = get_typed_op(op, self.dtype, thunk.dtype, is_right_scalar=True, kind="select")
+        op, thunk = _value_select_in_own_type(op, self.dtype, thunk, given)
         self._expect_op(op, ("SelectOp", "IndexUnaryOp"), within=method_name, argname="op")
         if thunk._is_cscalar:
             if thunk.dtype._is_udt:
@@ -1581,6 +1768,7 @@ class Vector(BaseType):
         .. code-block:: python
 
             total << v.reduce(monoid.plus)
+
         """
         method_name = "reduce"
         op = get_typed_op(op, self.dtype, kind="binary|aggregator")
@@ -1633,11 +1821,29 @@ class Vector(BaseType):
         *Note*: This is not a standard GraphBLAS function, but fits with other functions in the
         `Matrix Multiplication <../user_guide/operations.html#matrix-multiply>`__
         family of functions.
+
         """
+        return self._inner(other, op)
+
+    def _inner(self, other, op=semiring.plus_times, is_infix=False):
         method_name = "inner"
-        other = self._expect_type(other, Vector, within=method_name, argname="other", op=op)
-        op = get_typed_op(op, self.dtype, other.dtype, kind="semiring")
-        self._expect_op(op, "Semiring", within=method_name, argname="op")
+        if is_infix:
+            from .infix import VectorMatMulExpr
+
+            other = self._expect_type(
+                other, (Vector, VectorMatMulExpr), within=method_name, argname="other", op=op
+            )
+            op = _get_typed_op_from_exprs(op, self, other, kind="semiring")
+            self._expect_op(op, "Semiring", within=method_name, argname="op")
+            if isinstance(self, VectorMatMulExpr):
+                self = op(self).new()
+            if isinstance(other, VectorMatMulExpr):
+                other = op(other).new()
+        else:
+            other = self._expect_type(other, Vector, within=method_name, argname="other", op=op)
+            op = get_typed_op(op, self.dtype, other.dtype, kind="semiring")
+            self._expect_op(op, "Semiring", within=method_name, argname="op")
+
         expr = ScalarExpression(
             method_name,
             "GrB_vxm",
@@ -1671,6 +1877,7 @@ class Vector(BaseType):
             C << v.outer(w, op=binary.times)
 
         *Note*: This is not a standard GraphBLAS function.
+
         """
         from .matrix import MatrixExpression
 
@@ -1719,6 +1926,7 @@ class Vector(BaseType):
         .. code-block:: python
 
             w = v.reposition(20).new()
+
         """
         if size is None:
             size = self._size
@@ -1752,6 +1960,15 @@ class Vector(BaseType):
             dtype = self.dtype
         else:
             dtype = lookup_dtype(dtype)
+        if dtype is not self.dtype and (dtype._is_udt or self.dtype._is_udt):
+            # GraphBLAS copies a UDT element as raw bytes of this vector's type,
+            # past the end of a smaller one, so extract it in this type and cast
+            # it as a store does (or raise).
+            value = self._extract_element(resolved_indexes, None, opts, is_cscalar=is_cscalar)
+            if result is None:
+                result = Scalar(dtype, is_cscalar=is_cscalar, name=name)
+            result << value
+            return result
         idx = resolved_indexes.indices[0]
         if result is None:
             result = Scalar(dtype, is_cscalar=is_cscalar, name=name)
@@ -1760,11 +1977,12 @@ class Vector(BaseType):
             desc = descriptor_lookup(**opts)  # noqa: F841 (keep desc in scope for context)
         if is_cscalar:
             dtype_name = "UDT" if dtype._is_udt else dtype.name
-            if (
-                call(f"GrB_Vector_extractElement_{dtype_name}", [_Pointer(result), self, idx.index])
-                is not NoValue
-            ):
-                result._empty = False
+            # Report an error against this Vector: a C scalar has no GraphBLAS object
+            # to ask for the error text.
+            out = _Pointer(result, exc_arg=self)
+            info = call(f"GrB_Vector_extractElement_{dtype_name}", [out, self, idx.index])
+            # `s << v[i]` extracts into `s` itself, which may already have a value
+            result._empty = info is NoValue
         else:
             call("GrB_Vector_extractElement_Scalar", [result, self, idx.index])
         return result
@@ -1783,7 +2001,7 @@ class Vector(BaseType):
     def _assign_element(self, resolved_indexes, value):
         idx = resolved_indexes.indices[0]
         if type(value) is not Scalar:
-            dtype = self.dtype if self.dtype._is_udt else None
+            dtype = _literal_store_dtype(self.dtype, value)
             try:
                 value = Scalar.from_value(value, dtype, is_cscalar=None, name="")
             except TypeError:
@@ -1794,6 +2012,10 @@ class Vector(BaseType):
                     argname="value",
                     extra_message="Literal scalars also accepted.",
                 )
+        if value.dtype._is_udt or self.dtype._is_udt:
+            # After the conversion: an autocomputed element of another UDT type
+            # arrives here as a Scalar too.
+            value = _cast_for_store(value, self.dtype)
         if value._is_cscalar:
             if value._empty:
                 call("GrB_Vector_removeElement", [self, idx.index])
@@ -1810,6 +2032,8 @@ class Vector(BaseType):
 
     def _prep_for_assign(self, resolved_indexes, value, mask, is_submask, replace, opts):
         method_name = "__setitem__"
+        if output_type(value) in {Scalar, Vector}:
+            value = _cast_for_store(value, self.dtype)
         idx = resolved_indexes.indices[0]
         size = idx.size
         cscalar = idx.cscalar
@@ -1844,7 +2068,7 @@ class Vector(BaseType):
                 expr_repr = "[[{2._expr_name} elements]] = {0.name}"
         else:
             if type(value) is not Scalar:
-                dtype = self.dtype if self.dtype._is_udt else None
+                dtype = _literal_store_dtype(self.dtype, value)
                 try:
                     value = Scalar.from_value(value, dtype, is_cscalar=None, name="")
                 except (TypeError, ValueError):
@@ -1979,6 +2203,7 @@ class Vector(BaseType):
         Returns
         -------
         Vector
+
         """
         indices = np.fromiter(d.keys(), np.uint64)
         if dtype is None:
@@ -1986,10 +2211,7 @@ class Vector(BaseType):
         else:
             # If we know the dtype, then using `np.fromiter` is much faster
             dtype = lookup_dtype(dtype)
-            if dtype.np_type.subdtype is not None and np.__version__[:5] in {"1.21.", "1.22."}:
-                values, dtype = values_to_numpy_buffer(list(d.values()), dtype)  # FLAKY COVERAGE
-            else:
-                values = np.fromiter(d.values(), dtype.np_type)
+            values = np.fromiter(d.values(), dtype.np_type)
         if size is None and indices.size == 0:
             size = 0
         return cls.from_coo(indices, values, dtype, size=size, name=name)
@@ -2006,16 +2228,24 @@ class Vector(BaseType):
         Returns
         -------
         dict
+
         """
         indices, values = self.to_coo(sort=False)
-        return dict(zip(indices.tolist(), values.tolist()))
+        return dict(zip(indices.tolist(), values.tolist(), strict=True))
 
 
 if backend == "suitesparse":
-    Vector.ss = class_property(Vector.ss, ss)
+    # Built lazily per access, not stored, to avoid the ss/_parent reference
+    # cycle that would keep every Vector alive until the cyclic gc; see gh-559
+    # and the matching note in matrix.py.
+    def _ss(self):
+        return ss(self)
+
+    _ss.__name__ = _ss.__qualname__ = "ss"
+    Vector.ss = class_property(property(_ss), ss)
 else:
     Vector.ss = class_property(
-        Vector.ss, 'ss attribute is only available with "suitesparse" backend', exceptional=True
+        property(), 'ss attribute is only available with "suitesparse" backend', exceptional=True
     )
 
 
@@ -2135,7 +2365,6 @@ class VectorExpression(BaseExpression):
     to_coo = wrapdoc(Vector.to_coo)(property(automethods.to_coo))
     to_dense = wrapdoc(Vector.to_dense)(property(automethods.to_dense))
     to_dict = wrapdoc(Vector.to_dict)(property(automethods.to_dict))
-    to_values = wrapdoc(Vector.to_values)(property(automethods.to_values))
     vxm = wrapdoc(Vector.vxm)(property(automethods.vxm))
     wait = wrapdoc(Vector.wait)(property(automethods.wait))
     # These raise exceptions
@@ -2223,7 +2452,6 @@ class VectorIndexExpr(AmbiguousAssignOrExtract):
     to_coo = wrapdoc(Vector.to_coo)(property(automethods.to_coo))
     to_dense = wrapdoc(Vector.to_dense)(property(automethods.to_dense))
     to_dict = wrapdoc(Vector.to_dict)(property(automethods.to_dict))
-    to_values = wrapdoc(Vector.to_values)(property(automethods.to_values))
     vxm = wrapdoc(Vector.vxm)(property(automethods.vxm))
     wait = wrapdoc(Vector.wait)(property(automethods.wait))
     # These raise exceptions

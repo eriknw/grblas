@@ -1,4 +1,3 @@
-from . import backend as _backend
 from .core import ffi as _ffi
 from .core import lib as _lib
 from .core.utils import _Pointer
@@ -85,9 +84,35 @@ class NotImplementedException(GraphblasException):
     """
 
 
+# SuiteSparse errors
+class JitError(GraphblasException):
+    """SuiteSparse:GraphBLAS error using JIT."""
+
+
 # Our errors
 class UdfParseError(GraphblasException):
-    """Unable to parse the user-defined function."""
+    """Numba could not compile a user-defined function for the operand types.
+
+    Registering a function for built-in types raises it when Numba can compile the
+    function for none of them. With ``is_udt=True``, it is raised when the operator is
+    compiled for the operand types, for example for a field the record does not have,
+    or for a return value that does not fit the result type. See :ref:`tn_udf_compile`
+    and :ref:`tn_udt_udf_returns`.
+    """
+
+
+# Warnings
+class NoJITWarning(UserWarning):
+    """A lifted operator on a UDT runs without the SuiteSparse:GraphBLAS JIT.
+
+    Issued the first time an operator such as ``binary.plus[udt]`` is typed for
+    a UDT that has no C definition, once for each operator and UDT. The operator
+    still works, by calling its Numba function for each element, which is often
+    several times slower. :ref:`tn_jit_skipped` lists the causes.
+
+    A subclass of ``UserWarning``; silence it with
+    ``warnings.filterwarnings("ignore", category=NoJITWarning)``.
+    """
 
 
 _error_code_lookup = {
@@ -112,8 +137,11 @@ _error_code_lookup = {
 }
 GrB_SUCCESS = _lib.GrB_SUCCESS
 GrB_NO_VALUE = _lib.GrB_NO_VALUE
-if _backend == "suitesparse":
-    _error_code_lookup[_lib.GxB_EXHAUSTED] = StopIteration
+
+# SuiteSparse-specific errors
+_error_code_lookup[_lib.GxB_EXHAUSTED] = StopIteration
+if hasattr(_lib, "GxB_JIT_ERROR"):  # Added in 9.4
+    _error_code_lookup[_lib.GxB_JIT_ERROR] = JitError
 
 
 def check_status(response_code, args):
@@ -121,7 +149,7 @@ def check_status(response_code, args):
         return
     if response_code == GrB_NO_VALUE:
         return NoValue
-    if type(args) is list:
+    if isinstance(args, list):
         arg = args[0]
     else:
         arg = args
@@ -129,9 +157,32 @@ def check_status(response_code, args):
         arg = arg._exc_arg
     if type(arg) is _Pointer:
         arg = arg.val
-    type_name = type(arg).__name__
+    type_name = _error_type_name(type(arg))
     carg = arg._carg
     return check_status_carg(response_code, type_name, carg)
+
+
+def _error_type_name(cls):
+    """The type name whose ``GrB_<name>_error`` reports on objects of ``cls``.
+
+    A subclass of Matrix or Vector has no error function of its own, so it uses that of
+    the nearest base class that has one. Only the classes of graphblas.core count, which
+    is where every such type is: another class, such as a user's mixin, may share a
+    GraphBLAS type's name. Any other class keeps its own name.
+    """
+    # Every object a failing call can hand check_status is a Matrix, Vector, Scalar,
+    # Descriptor or Context, or a subclass of one, so the walk finds a match. Only
+    # BuiltinDescriptor and GlobalContext pass a class without an error function on the
+    # way, and their calls cannot fail.
+    for base in cls.__mro__:
+        if not base.__module__.startswith("graphblas.core."):
+            continue
+        try:
+            _libget(f"GrB_{base.__name__}_error")
+        except AttributeError:  # pragma: no cover (defensive)
+            continue
+        return base.__name__
+    return cls.__name__  # pragma: no cover (defensive)
 
 
 def check_status_carg(response_code, type_name, carg):

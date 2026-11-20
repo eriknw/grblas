@@ -9,6 +9,7 @@ import pytest
 import graphblas as gb
 import graphblas.binary.numpy as npbinary
 import graphblas.monoid.numpy as npmonoid
+import graphblas.op.numpy as npop
 import graphblas.semiring.numpy as npsemiring
 import graphblas.unary.numpy as npunary
 from graphblas import Vector, backend, config
@@ -39,7 +40,7 @@ def test_bool_doesnt_get_too_large():
             z = a.ewise_mult(b, gb.monoid.numpy.add).new()
     else:
         z = a.ewise_mult(b, gb.monoid.numpy.add).new()
-        x, y = z.to_coo()
+        _x, y = z.to_coo()
         np.testing.assert_array_equal(y, (True, True, True, False))
 
     def func(x):  # pragma: no cover (numba)
@@ -47,8 +48,120 @@ def test_bool_doesnt_get_too_large():
 
     op = gb.core.operator.UnaryOp.register_anonymous(func)
     z = a.apply(op).new()
-    x, y = z.to_coo()
+    _x, y = z.to_coo()
     np.testing.assert_array_equal(y, (True, False, True, False))
+
+
+@pytest.mark.skipif("not supports_udfs")
+# With numba and numpy versions that have numba issue #8478, _fmin_is_float is
+# True and fmax and fmin have no integer identities.
+@pytest.mark.skipif("npmonoid._fmin_is_float")
+@pytest.mark.parametrize("dtype", ["INT16", "INT32", "INT64"])
+def test_numpy_fmax_fmin_identity_outside_int8(dtype):
+    # The fmax identity of an integer type is its minimum, and fmin's is its
+    # maximum. Regression: fmax used int8's minimum (-128) for INT16 to INT64, so
+    # reducing values all below -128 gave -128. Only the UDF monoids, built when
+    # mapnumpy is False, read these identities.
+    np_dtype = getattr(np, dtype.lower())
+    lo = int(np.iinfo(np_dtype).min)
+    hi = int(np.iinfo(np_dtype).max)
+    assert npmonoid._monoid_identities["fmax"][dtype] == lo
+    assert npmonoid._monoid_identities["fmin"][dtype] == hi
+
+    # Build the UDF monoids anew with mapnumpy=False, whatever the session's
+    # mapnumpy; each module caches an operator on first access. The monoid is
+    # built from the BinaryOp cached on binary.numpy, which under mapnumpy=True
+    # is the built-in binary.max or binary.min; its typed ops have no ``_monoid``
+    # slot, so building a Monoid from it raises AttributeError. Building the UDF
+    # BinaryOp also caches it on op.numpy. Restore all three caches afterwards,
+    # removing an entry that was absent before.
+    orig = config["mapnumpy"]
+    names = ("fmax", "fmin")
+    modules = (npmonoid, npbinary, npop)
+    saved = [(module, name, module.__dict__.get(name)) for module in modules for name in names]
+    config.set(mapnumpy=False)
+    for module, name, _ in saved:
+        module.__dict__.pop(name, None)
+    try:
+        below = [-1000, -2000, -3000]  # all below int8's min, valid for INT16+
+        above = [1000, 2000, 3000]  # all above int8's max
+        v_below = Vector.from_coo([0, 1, 2], below, dtype=dtype)
+        v_above = Vector.from_coo([0, 1, 2], above, dtype=dtype)
+        assert v_below.reduce(npmonoid.fmax).new().value == max(below)  # -1000
+        assert v_above.reduce(npmonoid.fmin).new().value == min(above)  # 1000
+        assert npmonoid.fmax[dtype].identity == lo
+        assert npmonoid.fmin[dtype].identity == hi
+    finally:
+        config.set(mapnumpy=orig)
+        for module, name, obj in saved:
+            if obj is None:
+                module.__dict__.pop(name, None)
+            else:
+                module.__dict__[name] = obj
+
+
+def test_numpy_monoid_identity_matches_builtin():
+    # mapnumpy must not change a numpy monoid's identity. For each numpy monoid
+    # that maps to a built-in one, its identity in _monoid_identities, which the
+    # mapnumpy=False build uses, equals the built-in identity for every dtype they
+    # share. Identities are compared after a cast to the dtype, so bitwise_and's
+    # -1 and band's 255 agree for UINT8. Regression: the fmax identities (see
+    # test_numpy_fmax_fmin_identity_outside_int8) and logical_or's, which was True.
+    # Reading the table builds no operators, so no caches change.
+    identities = npmonoid._monoid_identities
+    mismatches = []
+    for np_name, gb_name in npmonoid._numpy_to_graphblas.items():
+        table = identities[np_name]
+        gb_monoid = getattr(gb.monoid, gb_name)
+        for dtype in gb_monoid.types:
+            if isinstance(table, dict):
+                if dtype.name not in table:
+                    continue  # numpy op does not define this dtype
+                np_id = table[dtype.name]
+            else:
+                np_id = table  # scalar identity applies to every dtype
+            gb_id = gb_monoid[dtype].identity
+            np_cast = np.asarray(np_id).astype(dtype.np_type)
+            gb_cast = np.asarray(gb_id).astype(dtype.np_type)
+            if np_cast != gb_cast:
+                mismatches.append(f"{np_name}[{dtype.name}]={np_id!r} vs {gb_name}={gb_id!r}")
+    assert not mismatches, mismatches
+
+
+def test_numpy_monoid_unmapped_identity_consistency():
+    # test_numpy_monoid_identity_matches_builtin skips the numpy monoids with no
+    # built-in counterpart: gcd, hypot, logaddexp, logaddexp2, maximum and
+    # minimum. maximum and minimum differ from fmax and fmin only in how they
+    # treat NaN, so their identities must equal fmax's and fmin's, which that test
+    # checks against the built-in max and min.
+    identities = npmonoid._monoid_identities
+    mismatches = []
+    for np_name, twin in (("maximum", "fmax"), ("minimum", "fmin")):
+        table = identities[np_name]
+        twin_table = identities[twin]
+        # fmax and fmin have no integer identities when _fmin_is_float
+        shared = table.keys() & twin_table.keys()
+        assert shared, f"{np_name}/{twin} share no dtypes"
+        for name in sorted(shared):
+            np_type = gb.dtypes.lookup_dtype(name).np_type
+            np_cast = np.asarray(table[name]).astype(np_type)
+            twin_cast = np.asarray(twin_table[name]).astype(np_type)
+            if np_cast != twin_cast:
+                mismatches.append(
+                    f"{np_name}[{name}]={table[name]!r} vs {twin}[{name}]={twin_table[name]!r}"
+                )
+    assert not mismatches, mismatches
+
+    # The identity of logaddexp and logaddexp2 is -inf. Only the presence of gcd's
+    # and hypot's identities is checked: their identity, 0, is neutral only for
+    # nonnegative x, since they return absolute values (gcd(0, -5) == 5).
+    for np_name in ("logaddexp", "logaddexp2"):
+        table = identities[np_name]
+        assert table, f"{np_name} identity table is empty"
+        for name, value in table.items():
+            assert value == -np.inf, f"{np_name}[{name}]={value!r} != -inf"
+    for np_name in ("gcd", "hypot"):
+        assert identities[np_name], f"{np_name} identity table is empty"
 
 
 @pytest.mark.slow
@@ -191,7 +304,7 @@ def test_npbinary():
                         compare_op = isclose
                     else:
                         np_result = getattr(np, binary_name)(np_left, np_right)
-                        if binary_name in {"arctan2"}:
+                        if binary_name == "arctan2":
                             compare_op = isclose
                         else:
                             compare_op = equal

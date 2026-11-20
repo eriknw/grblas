@@ -30,6 +30,30 @@ When a data type is needed in an API call, a string or numpy or numba dtype may 
 instead of the actual data type object. Additionally, the Python builtin
 ``bool``, ``int``, and ``float`` may be used. ``int`` indicates INT64 and ``float`` indicates FP64.
 
+.. _python_numbers:
+
+Python numbers in operations
+----------------------------
+
+A Python ``bool``, ``int``, ``float`` or ``complex`` used as an operand, such as the ``1``
+in ``v + 1``, is typed as in numpy 2 (NEP 50). It takes the data type of the other
+operand when that type can hold its kind of number: a ``bool`` takes any type, an ``int``
+an integer, float or complex type, a ``float`` a float or complex type, and a ``complex`` a
+complex type. Otherwise an ``int`` is INT64, a ``float`` FP64, and a ``complex`` FC64 (FC32
+with an FP32 operand). With an INT8 Vector ``v``:
+
+.. code-block:: python
+
+    (v + 1).new()  # INT8
+    (v * 0.5).new()  # FP64
+    (v * 2).new()  # INT8, so an element of 100 wraps to -56, as in numpy
+    # (v + 300).new()  raises OverflowError: 300 is out of range for INT8
+
+A numpy scalar or a ``Scalar`` keeps its own type: ``v + np.int64(1)`` is INT64. Use
+one to compute in a wider type. python-graphblas applies these rules itself, so they do
+not depend on the installed version of numpy. The full rules, for comparisons, typed
+operators, thunks and user-defined types too, are in :ref:`tn_python_numbers`.
+
 User-defined Types
 ------------------
 
@@ -43,3 +67,5 @@ First create a custom numpy dtype. Then register it in the ``graphblas.dtypes`` 
     Point = gb.dtypes.register_new("Point", NP_Point)
     # Create a 10-element sparse vector holding Points
     v = gb.Vector(Point, size=10)
+
+See :doc:`udt` for more.

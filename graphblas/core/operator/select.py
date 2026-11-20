@@ -1,9 +1,151 @@
 import inspect
 
-from ... import _STANDARD_OPERATOR_NAMES, select
-from ...dtypes import BOOL
-from .base import OpBase, ParameterizedUdf, TypedOpBase, _call_op, _deserialize_parameterized
-from .indexunary import IndexUnaryOp
+from ... import select
+from ...dtypes import BOOL, UINT64
+from .. import _has_numba
+from .base import OpBase, ParameterizedUdf, TypedOpBase, _call_op
+from .indexunary import IndexUnaryOp, TypedBuiltinIndexUnaryOp
+
+if _has_numba:
+    from .udf import _compile_udf_for_udt, _finalize_udt_op, _get_udt_wrapper
+
+
+_VALUE_OPS = {"valueeq", "valuene", "valuelt", "valuele", "valuegt", "valuege"}
+
+
+def _value_select_in_own_type(op, dtype, thunk, given):
+    """Return ``op`` and ``thunk`` for ``select`` on built-in ``dtype``, as a value op of ``dtype``.
+
+    SuiteSparse:GraphBLAS before 10.5.2 (see the MAINT note below) runs ``select`` with
+    a value op of another type than the input's by reading the thunk's bytes as the
+    input's type. The spec casts both to the op's type instead. On an INT8 vector,
+    ``valueeq`` with ``1.0`` compares with 0, and ``valuelt`` with ``300`` compares
+    with 44. ``apply`` with the same op is right.
+
+    So the comparison is made in the input's own type, with a thunk that selects the
+    same elements:
+
+    - For integers, ``x < 2.5`` becomes ``x < 3``. A thunk that no element can equal,
+      or that every element or none passes, becomes a comparison that selects
+      everything or nothing.
+    - For floats, the thunk is rounded toward the side that keeps the comparison
+      exact. For ``valueeq`` and ``valuene``, a thunk that does not convert exactly
+      equals no element.
+    - Complex numbers have no order, so only ``valueeq`` and ``valuene`` apply. As for
+      floats, a thunk that does not convert exactly equals no element.
+
+    ``given`` is the thunk as the caller gave it. Its value is exact where ``thunk``
+    may have rounded it (an int beyond 64 bits is FP64). Other ops and types are
+    returned unchanged.
+    """
+    # MAINT 2026-10-28: works around the SuiteSparse:GraphBLAS bug above (seen in
+    # 8.0.2 through 10.5.1; fixed in 10.5.2 by DrTimothyAldenDavis/GraphBLAS#463).
+    # The fix casts both to the op's type, which can round the thunk: with FP32
+    # values, an INT64 thunk of 2**53 + 1 is FP64 2**53 and equals 2**53. Once
+    # every supported version has the fix, keep only what makes the comparison exact.
+    if op.type is dtype or dtype._is_udt or op.parent.name not in _VALUE_OPS:
+        return op, thunk
+    import math
+
+    import numpy as np
+
+    from ... import indexunary
+    from ..scalar import Scalar
+
+    parent = op.parent
+    name = parent.name
+    if (
+        parent is not getattr(select, name)
+        and parent is not getattr(indexunary, name)
+        or dtype.np_type.kind not in "biufc"
+        or thunk._is_empty
+    ):
+        return op, thunk
+    value = given.value if type(given) is Scalar else given
+    if isinstance(value, (np.generic, np.ndarray)):
+        value = value.item()
+    np_type = dtype.np_type
+    if isinstance(value, complex) and np_type.kind != "c":
+        if value.imag != 0:
+            if name not in {"valueeq", "valuene"}:  # pragma: no cover (no complex order)
+                return op, thunk
+            value = math.nan  # no real number equals it, and nothing equals NaN
+        else:
+            value = value.real
+    if np_type.kind == "c":
+        # Only valueeq and valuene accept complex values. As for floats, a thunk that
+        # does not convert exactly (2**53 + 1 to complex64, or one with a NaN part)
+        # equals no element, as NaN does.
+        with np.errstate(over="ignore", invalid="ignore"):
+            near = np_type.type(value)
+        real, imag = (value.real, value.imag) if isinstance(value, complex) else (value, 0)
+        exact = float(near.real) == real and float(near.imag) == imag
+        new_name, new_value = name, near if exact else np_type.type(complex(math.nan, math.nan))
+    elif np_type.kind == "f":
+        nan, ftype = np_type.type(np.nan), np_type.type
+        if value != value:  # NaN: only ``!=`` holds, for every element
+            new_name, new_value = name, nan
+        else:
+            # A finite value too large for ftype is infinity there, which still
+            # compares right with every element, so numpy need not warn.
+            with np.errstate(over="ignore"):
+                near = ftype(value)
+            above = near if float(near) >= value else np.nextafter(near, ftype(math.inf))
+            below = near if float(near) <= value else np.nextafter(near, ftype(-math.inf))
+            new_name = name
+            if name in {"valueeq", "valuene"}:
+                # No element equals NaN: == selects nothing and != everything.
+                new_value = near if float(near) == value else nan
+            else:
+                new_value = above if name in {"valuelt", "valuege"} else below
+    else:
+        if np_type.kind == "b":
+            lo, hi = 0, 1
+        else:
+            info = np.iinfo(np_type)
+            lo, hi = int(info.min), int(info.max)
+        keep_all, keep_none = ("valuege", lo), ("valuelt", lo)
+        if value != value:
+            new_name, new_value = keep_all if name == "valuene" else keep_none
+        elif name in {"valueeq", "valuene"}:
+            # An int is whole, and math.isfinite cannot take one too large for a float.
+            exact = type(value) is int or (math.isfinite(value) and value == math.floor(value))
+            if exact and lo <= value <= hi:
+                new_name, new_value = name, int(value)
+            else:
+                new_name, new_value = keep_all if name == "valuene" else keep_none
+        else:
+            # Integers: x < t is x < ceil(t), x <= t is x <= floor(t), and so on.
+            if type(value) is float and math.isinf(value):
+                bound = value
+            elif name in {"valuelt", "valuege"}:
+                bound = math.ceil(value)
+            else:
+                bound = math.floor(value)
+            passes_all = {
+                "valuelt": bound > hi,
+                "valuele": bound >= hi,
+                "valuegt": bound < lo,
+                "valuege": bound <= lo,
+            }[name]
+            passes_none = {
+                "valuelt": bound <= lo,
+                "valuele": bound < lo,
+                "valuegt": bound >= hi,
+                "valuege": bound > hi,
+            }[name]
+            if passes_all:
+                new_name, new_value = keep_all
+            elif passes_none:
+                new_name, new_value = keep_none
+            else:
+                new_name, new_value = name, int(bound)
+        if np_type.kind == "b":
+            new_value = bool(new_value)
+    module = select if isinstance(parent, SelectOp) else indexunary
+    new_op = getattr(module, new_name)[dtype]
+    new_thunk = Scalar.from_value(new_value, dtype, is_cscalar=thunk._is_cscalar, name="")
+    return new_op, new_thunk
 
 
 class TypedBuiltinSelectOp(TypedOpBase):
@@ -15,13 +157,20 @@ class TypedBuiltinSelectOp(TypedOpBase):
             thunk = False  # most basic form of 0 when unifying dtypes
         return _call_op(self, val, thunk=thunk)
 
+    thunk_type = TypedBuiltinIndexUnaryOp.thunk_type
+
 
 class TypedUserSelectOp(TypedOpBase):
     __slots__ = ()
     opclass = "SelectOp"
+    # The handle is a GrB_IndexUnaryOp. One made by ``_from_indexunary`` borrows the
+    # IndexUnaryOp's handle and sets ``_gb_obj_owner``, so it is not freed here.
+    # Freeing it from both ops would be a use-after-free that tests do not catch,
+    # since a freed handle usually still reads as valid.
+    _owns_gb_obj = True
 
-    def __init__(self, parent, name, type_, return_type, gb_obj):
-        super().__init__(parent, name, type_, return_type, gb_obj, f"{name}_{type_}")
+    def __init__(self, parent, name, type_, return_type, gb_obj, dtype2=None):
+        super().__init__(parent, name, type_, return_type, gb_obj, f"{name}_{type_}", dtype2=dtype2)
 
     @property
     def orig_func(self):
@@ -31,6 +180,7 @@ class TypedUserSelectOp(TypedOpBase):
     def _numba_func(self):
         return self.parent._numba_func
 
+    thunk_type = TypedBuiltinSelectOp.thunk_type
     __call__ = TypedBuiltinSelectOp.__call__
 
 
@@ -49,22 +199,6 @@ class ParameterizedSelectOp(ParameterizedUdf):
         sel = self.func(*args, **kwargs)
         sel._parameterized_info = (self, args, kwargs)
         return SelectOp.register_anonymous(sel, self.name, is_udt=self._is_udt)
-
-    def __reduce__(self):
-        # NOT COVERED
-        name = f"select.{self.name}"
-        if not self._anonymous and name in _STANDARD_OPERATOR_NAMES:
-            return name
-        return (self._deserialize, (self.name, self.func, self._anonymous))
-
-    @staticmethod
-    def _deserialize(name, func, anonymous):
-        # NOT COVERED
-        if anonymous:
-            return SelectOp.register_anonymous(func, name, parameterized=True)
-        if (rv := SelectOp._find(name)) is not None:
-            return rv
-        return SelectOp.register_new(name, func, parameterized=True)
 
 
 class SelectOp(OpBase):
@@ -105,6 +239,11 @@ class SelectOp(OpBase):
                     t.return_type,
                     t.gb_obj,
                 )
+                # Borrow the IndexUnaryOp's handle. Holding ``t`` keeps it alive while
+                # this op can use it: in ``register_anonymous``, ``iop`` is a temporary,
+                # and once it is collected the handle would be freed, and every call
+                # would raise UninitializedObject.
+                op._gb_obj_owner = t
             else:
                 op = cls._typed_class(
                     obj,
@@ -120,6 +259,31 @@ class SelectOp(OpBase):
             obj.types[type_] = op.return_type
         return obj
 
+    def _compile_udt(self, dtype, dtype2):
+        if dtype2 is None:  # pragma: no cover
+            dtype2 = dtype
+        dtypes = (dtype, dtype2)
+        if dtypes in self._udt_types:
+            return self._udt_ops[dtypes]
+        from ..udt import _refuse_half
+
+        _refuse_half(self, dtype, dtype2)
+        if self._numba_func is None:
+            raise KeyError(f"{self.name} does not work with {dtypes} types")
+
+        # It would be nice if we could reuse compiling done for IndexUnaryOp
+        numba_func = self._numba_func
+        sig = (dtype.numba_type, UINT64.numba_type, UINT64.numba_type, dtype2.numba_type)
+        _compile_udf_for_udt(
+            numba_func, sig, op_kind="select", op_name=self.name, dtypes=(dtype, dtype2)
+        )
+        select_wrapper, wrapper_sig = _get_udt_wrapper(
+            numba_func, BOOL, dtype, dtype2, include_indexes=True
+        )
+        return _finalize_udt_op(
+            self, dtype, dtype2, BOOL, select_wrapper, wrapper_sig, TypedUserSelectOp
+        )
+
     @classmethod
     def register_anonymous(cls, func, name=None, *, parameterized=False, is_udt=False):
         """Register a SelectOp without registering it in the ``graphblas.select`` namespace.
@@ -132,12 +296,14 @@ class SelectOp(OpBase):
         func : FunctionType
             The function to compile. For all current backends, this must be able
             to be compiled with ``numba.njit``.
-            ``func`` takes four input parameters--any dtype, int64, int64,
-            any dtype and returns boolean. The first argument (any dtype) is
-            the value of the input Matrix or Vector, the second argument (int64)
+            ``func`` takes four input parameters (any dtype, uint64, uint64,
+            any dtype) and returns boolean. The first argument (any dtype) is
+            the value of the input Matrix or Vector, the second argument (uint64)
             is the row index of the Matrix or the index of the Vector, the third
-            argument (int64) is the column index of the Matrix or 0 for a Vector,
+            argument (uint64) is the column index of the Matrix or 0 for a Vector,
             and the fourth argument (any dtype) is the value of the input Scalar.
+            A difference of two indices wraps when it would be negative; see
+            :ref:`unsigned indices <udf_indices>`.
         name : str, optional
             The name of the operator. This *does not* show up as ``gb.select.{name}``.
         parameterized : bool, default False
@@ -159,6 +325,7 @@ class SelectOp(OpBase):
         Returns
         -------
         SelectOp or ParameterizedSelectOp
+
         """
         cls._check_supports_udf("register_anonymous")
         if parameterized:
@@ -182,12 +349,14 @@ class SelectOp(OpBase):
         func : FunctionType
             The function to compile. For all current backends, this must be able
             to be compiled with ``numba.njit``.
-            ``func`` takes four input parameters--any dtype, int64, int64,
-            any dtype and returns boolean. The first argument (any dtype) is
-            the value of the input Matrix or Vector, the second argument (int64)
+            ``func`` takes four input parameters (any dtype, uint64, uint64,
+            any dtype) and returns boolean. The first argument (any dtype) is
+            the value of the input Matrix or Vector, the second argument (uint64)
             is the row index of the Matrix or the index of the Vector, the third
-            argument (int64) is the column index of the Matrix or 0 for a Vector,
+            argument (uint64) is the column index of the Matrix or 0 for a Vector,
             and the fourth argument (any dtype) is the value of the input Scalar.
+            A difference of two indices wraps when it would be negative; see
+            :ref:`unsigned indices <udf_indices>`.
         parameterized : bool, default False
             When True, create a parameterized user-defined operator, which means
             additional parameters can be "baked into" the operator when used.
@@ -215,6 +384,7 @@ class SelectOp(OpBase):
         >>> gb.select.register_new("upper_left_triangle", lambda x, i, j, thunk: i + j <= thunk)
         >>> dir(gb.select)
         [..., 'upper_left_triangle', ...]
+
         """
         cls._check_supports_udf("register_new")
         iop = IndexUnaryOp.register_new(
@@ -271,19 +441,10 @@ class SelectOp(OpBase):
         self.is_positional = is_positional
         self._is_udt = is_udt
         if is_udt:
-            # NOT COVERED
-            self._udt_types = {}  # {dtype: DataType}
-            self._udt_ops = {}  # {dtype: TypedUserIndexUnaryOp}
-
-    def __reduce__(self):
-        if self._anonymous:
-            if hasattr(self.orig_func, "_parameterized_info"):
-                # NOT COVERED
-                return (_deserialize_parameterized, self.orig_func._parameterized_info)
-            return (self.register_anonymous, (self.orig_func, self.name))
-        if (name := f"select.{self.name}") in _STANDARD_OPERATOR_NAMES:
-            return name
-        # NOT COVERED
-        return (self._deserialize, (self.name, self.orig_func))
+            self._udt_types = {}  # {(dtype, thunk_type): DataType}
+            self._udt_ops = {}  # {(dtype, thunk_type): TypedUserSelectOp}
 
     __call__ = TypedBuiltinSelectOp.__call__
+
+
+ParameterizedSelectOp._op_class = SelectOp

@@ -1,8 +1,11 @@
+import cmath
 import inspect
 import itertools
+import math
 import pickle
 import sys
 import types
+import warnings
 import weakref
 
 import numpy as np
@@ -23,10 +26,9 @@ from graphblas.exceptions import (
     UdfParseError,
 )
 
-from .conftest import autocompute, compute, pypy
+from .conftest import autocompute, compute, op_items, pypy
 
 from graphblas import Matrix, Scalar, Vector  # isort:skip (for dask-graphblas)
-
 
 suitesparse = backend == "suitesparse"
 
@@ -139,6 +141,14 @@ def test_from_coo():
         Vector.from_coo([0], [1, 2])
 
 
+@pytest.mark.parametrize("np_type", [np.int8, np.int16, np.int32, np.int64, np.uint32, np.float32])
+def test_from_coo_numpy_scalars_keep_dtype(np_type):
+    # A list of NumPy scalars gives the dtype an ndarray of them gives
+    expected = dtypes.lookup_dtype(np_type)
+    assert Vector.from_coo([0, 1], [np_type(1), np_type(2)]).dtype == expected
+    assert Vector.from_coo([0, 1], np.array([1, 2], np_type)).dtype == expected
+
+
 def test_from_coo_scalar():
     u = Vector.from_coo([0, 1, 3], 7)
     assert u.size == 4
@@ -163,6 +173,37 @@ def test_from_coo_scalar():
     if suitesparse:
         with pytest.raises(ValueError, match="not iso"):
             u.ss.iso_value
+
+
+@pytest.mark.skipif("not suitesparse")
+def test_ss_iso_value_of_an_empty_iso_vector():
+    # As in test_ss_iso_value_of_an_empty_iso_matrix: an empty Vector SuiteSparse marks
+    # iso has an empty iso_value.
+    u = Vector.from_coo([], 7, size=3)
+    w = Vector.from_coo([1], [1.0], size=3).select("==", 2).new()
+    x = Vector(int, 3)
+    assert u.ss.is_iso
+    assert not x.ss.is_iso
+    for v in [u, w, x]:
+        if v.ss.is_iso:
+            value = v.ss.iso_value
+            assert isinstance(value, Scalar)
+            assert value.dtype == v.dtype
+            assert value.is_empty
+        else:
+            with pytest.raises(ValueError, match="not iso"):
+                v.ss.iso_value
+
+
+@pytest.mark.skipif("not suitesparse")
+@pytest.mark.parametrize("method", ["export", "unpack"])
+def test_ss_export_full_of_a_vector_that_is_not_full(method):
+    # SuiteSparse refuses with GrB_INVALID_VALUE and sets no message, so the error
+    # names the missing entries itself. Regression: the message was blank.
+    v = Vector.from_coo([1], [2.0], size=3)
+    with pytest.raises(InvalidValue, match="1 of 3 entries is not full"):
+        getattr(v.ss, method)("full")
+    assert v.isequal(Vector.from_coo([1], [2.0], size=3))
 
 
 def test_from_coo_default_values():
@@ -274,6 +315,11 @@ def test_extract_element(v):
     s = Scalar(int)
     s << v[1]
     assert s == 1
+    # Extracting a missing element empties a Scalar that has a value
+    for is_cscalar in [True, False]:
+        s = Scalar.from_value(5, is_cscalar=is_cscalar)
+        s << v[0]
+        assert s.is_empty
 
 
 def test_set_element(v):
@@ -748,6 +794,11 @@ def test_select(v):
     w8 = select.index(v >= 4).new()
     expected = Vector.from_coo([4, 6], [2, 0], size=7)
     assert w8.isequal(expected)
+    # The index is compared with the bound given, not with 300 typed as INT8 (infinity)
+    w = Vector.from_coo([0, 200, 399], 1, dtype=dtypes.INT8, size=400)
+    assert select.index(w < 300).new().to_coo()[0].tolist() == [0, 200]
+    assert select.index(w >= 300).new().to_coo()[0].tolist() == [399]
+    assert select.index(w > 2.5).new().to_coo()[0].tolist() == [200, 399]
 
 
 @autocompute
@@ -948,62 +999,299 @@ def test_reduce_agg(v):
     assert s.is_empty
 
 
-@pytest.mark.skipif("not suitesparse")
+def test_reduce_agg_count_is_int64(v):
+    """Aggregators that count should default to INT64 return dtype."""
+    assert v.dtype == dtypes.INT64
+    res = v.reduce(agg.count).new()
+    assert res.dtype == dtypes.INT64
+    assert res == 4
+    res = v.dup(dtypes.INT8).reduce(agg.count).new()
+    assert res.dtype == dtypes.INT64
+    assert res == 4
+    # Allow return dtype to be specified
+    res = v.dup(dtypes.INT8).reduce(agg.count[dtypes.INT16]).new()
+    assert res.dtype == dtypes.INT16
+    assert res == 4
+
+
+def test_reduce_agg_count_exists_outputs(v):
+    """``agg.count`` and ``agg.exists`` on a Vector store like any other reduce.
+
+    They accumulate, store into a C scalar, return empty on an empty Vector, and wrap a
+    count in a narrow type such as INT8.
+    """
+    empty = Vector(int, size=7)
+    assert empty.reduce(agg.count).new().is_empty
+    assert empty.reduce(agg.exists).new().is_empty
+    s = Scalar.from_value(10, is_cscalar=True)
+    s(accum=binary.plus) << v.reduce(agg.count)
+    assert s == 14
+    s(accum=binary.plus) << empty.reduce(agg.count)
+    assert s == 14
+    for is_cscalar in [True, False]:
+        g = Scalar.from_value(10, is_cscalar=is_cscalar)
+        g << empty.reduce(agg.exists)
+        assert g.is_empty
+    # Accumulate the result of a semiring and of a composite aggregator too
+    t = Scalar.from_value(1.0)
+    t(accum=binary.plus) << v.reduce(agg.sum_of_squares)
+    t(accum=binary.plus) << v.reduce(agg.mean)
+    assert t == 1 + 6 + 1
+    # Counting in INT8 wraps, as summing ones in INT8 does
+    w = Vector.from_coo(np.arange(300), 1, size=300)
+    assert w.reduce(agg.count[dtypes.INT8]).new() == 300 - 256
+    c = Scalar(dtypes.INT8, is_cscalar=True)
+    c << w.reduce(agg.count)
+    assert c == 300 - 256
+    result = w.reduce(agg.exists[dtypes.BOOL]).new()
+    assert result.dtype == dtypes.BOOL
+    assert result.value
+    assert w.reduce(agg.mean).new() == 1
+
+
+def test_reduce_agg_logaddexp2_integers():
+    """logaddexp2 on integers computes 2**x in floating point, as on floats."""
+    v = Vector.from_coo([0, 1], [-1, -1])
+    assert v.reduce(agg.logaddexp2).new() == 0
+    v = Vector.from_coo([0, 1], [70, 70])
+    assert v.reduce(agg.logaddexp2).new() == 71
+    assert v.reduce(agg.logaddexp2).new() == v.dup(float).reduce(agg.logaddexp2).new()
+
+
+def test_reduce_agg_sum_of_inverses_rounding():
+    """sum_of_inverses gives the correctly rounded 1 / x, with infinities at zeros."""
+    # `pow(x, -1.0)` from some C libraries is one ulp off for this x
+    x = -1.545487201832955
+    assert Vector.from_coo([0], [x]).reduce(agg.sum_of_inverses).new().value == 1 / x
+    assert Vector.from_coo([0, 1], [2, 4]).reduce(agg.sum_of_inverses).new() == 0.75
+    assert Vector.from_coo([0], [0]).reduce(agg.sum_of_inverses).new() == np.inf
+    assert Vector.from_coo([0], [-0.0]).reduce(agg.sum_of_inverses).new() == -np.inf
+    if dtypes._supports_complex:
+        result = Vector.from_coo([0, 1], [2j, 1 + 1j]).reduce(agg.sum_of_inverses).new()
+        assert result.dtype == dtypes.FC64
+        assert result.isclose(0.5 - 1j)
+
+
+@pytest.mark.parametrize("dtype", ["BOOL", "INT8", "UINT8", "INT64", "FP32", "FP64", "FC64"])
+def test_reduce_agg_norms(dtype):
+    """L1norm and Linfnorm on each kind of number match numpy, on a Vector and a Matrix."""
+    if dtype == "FC64" and not dtypes._supports_complex:
+        pytest.skip("no complex dtypes")
+    values = {
+        "BOOL": [True, False, True, True, False, True],
+        # abs(-128) is -128 in INT8, as in numpy
+        "INT8": [-128, 5, -7, 0, 100, -1],
+        "UINT8": [255, 5, 7, 0, 3, 1],
+        "INT64": [-(2**40), 5, -7, 0, 3, -1],
+        "FP32": [-np.inf, 2.5, -7.25, -0.0, 3.0, -1.0],
+        "FP64": [-1e300, 2.5, -7.25, -0.0, 3.0, -1.0],
+        "FC64": [-3 + 4j, 2.5, -7.25j, 0, 1 + 1j, -1],
+    }[dtype]
+    npvals = np.array(values, dtype=dtypes.lookup_dtype(dtype).np_type)
+    v = Vector.from_coo(np.arange(6), npvals, dtype=dtype)
+    A = Matrix.from_coo([0, 0, 0, 2, 2, 2], [0, 1, 2, 0, 1, 3], npvals, dtype=dtype, nrows=3)
+    absvals = np.abs(npvals)
+    norms = [(agg.Linfnorm, np.fmax.reduce)]
+    if dtype != "BOOL":
+        # Sums wrap in the type, as in GraphBLAS: 255 + 5 + 7 is 11 in UINT8
+        norms.append((agg.L1norm, lambda x: np.add.reduce(x, dtype=x.dtype)))
+    for aggr, npfunc in norms:
+        if dtype == "FC64" and not supports_udfs:
+            # Without Numba, Linfnorm has no complex type and L1norm returns complex
+            continue
+        expected = npfunc(absvals)
+        assert v.reduce(aggr).new().isclose(expected)
+        assert A.reduce_scalar(aggr).new().isclose(expected)
+        rowwise = A.reduce_rowwise(aggr).new()
+        assert rowwise.dtype == absvals.dtype
+        assert rowwise.isclose(Vector.from_coo([0, 2], [npfunc(absvals[:3]), npfunc(absvals[3:])]))
+        columnwise = A.T.reduce_columnwise(aggr).new()
+        assert columnwise.isclose(rowwise)
+    if dtype == "FP64":
+        # NaN propagates through the sum; the max monoid skips it
+        v[2] = np.nan
+        assert np.isnan(v.reduce(agg.L1norm).new().value)
+        assert v.reduce(agg.Linfnorm).new() == 1e300
+
+
+def test_reduce_agg_all_nan_and_negative_zero():
+    """Linfnorm of only NaN is NaN, and sum_of_inverses of only -inf is -0.0.
+
+    The Vector and the row results of the Matrix are bitmap, where a reduce to a Scalar in
+    SuiteSparse starts from the identity and would give -inf and +0.0.
+    """
+    v = Vector.from_coo([0, 2, 4, 6], [np.nan] * 4, size=8)
+    assert np.isnan(v.reduce(agg.Linfnorm).new().value)
+    rows, cols = [0, 0, 2, 3], [0, 1, 1, 3]
+    A = Matrix.from_coo(rows, cols, [np.nan] * 4, nrows=4, ncols=4)
+    assert np.isnan(A.reduce_scalar(agg.Linfnorm).new().value)
+    A = Matrix.from_coo(rows, cols, [-np.inf] * 4, nrows=4, ncols=4)
+    result = A.reduce_scalar(agg.sum_of_inverses).new().value
+    assert result == 0
+    assert np.signbit(result)
+
+
+def test_reduce_agg_empty_iso():
+    """Each aggregator returns an empty Scalar for an iso Vector or Matrix with a dimension of 0.
+
+    In SuiteSparse, a product over an inner dimension of 0 with iso operands can return an entry.
+    """
+    v = Vector("UINT8", size=0)
+    v[...] = 5
+    A = Matrix("UINT8", nrows=0, ncols=4)
+    A[...] = 5
+    B = Matrix("UINT8", nrows=3, ncols=0)
+    B[...] = 5
+    for attr, aggr in op_items(agg):
+        if not isinstance(aggr, agg.Aggregator):
+            continue
+        assert compute(v.reduce(aggr).new().value) is None
+        if attr not in {"argmin", "argmax", "first_index", "last_index"}:
+            for M in [A, A.T, B, B.T]:
+                assert compute(M.reduce_scalar(aggr).new().value) is None
+
+
+def test_reduce_agg_vector_apply():
+    """The aggregators that reduce a Vector with an apply and then a reduce match numpy.
+
+    So do Linfnorm, L1norm on integers, the composites built on ``sum_of_squares``, and
+    ``logaddexp`` reduced with one dot product instead.
+    """
+    rng = np.random.default_rng(0)
+    vals = rng.standard_normal(10000)
+    v = Vector.from_dense(vals)
+    assert v.reduce(agg.sum_of_squares).new().isclose(np.sum(vals**2))
+    assert v.reduce(agg.hypot).new().isclose(np.sqrt(np.sum(vals**2)))
+    assert v.reduce(agg.logaddexp).new().isclose(np.logaddexp.reduce(vals))
+    assert v.reduce(agg.logaddexp2).new().isclose(np.logaddexp2.reduce(vals))
+    # The same recipe without `vector_apply` reduces with one dot product, `init.T @ v`
+    dot_logaddexp = agg.Aggregator(
+        "dot_logaddexp",
+        initval=np.e,
+        semiring=semiring.plus_pow,
+        switch=True,
+        semiring2=semiring.plus_first,
+        finalize=unary.log,
+    )
+    assert v.reduce(dot_logaddexp).new().isclose(np.logaddexp.reduce(vals))
+    assert v.reduce(agg.Linfnorm).new() == np.abs(vals).max()
+    assert v.reduce(agg.varp).new().isclose(np.var(vals))
+    assert v.reduce(agg.stds).new().isclose(np.std(vals, ddof=1))
+    assert v.reduce(agg.root_mean_square).new().isclose(np.sqrt(np.mean(vals**2)))
+    s = Scalar(float, is_cscalar=True)
+    s << v.reduce(agg.hypot)
+    assert s.isclose(np.sqrt(np.sum(vals**2)))
+    ints = rng.integers(-1000, 1000, 10000)
+    w = Vector.from_dense(ints)
+    assert w.reduce(agg.sum_of_squares).new() == np.sum(ints**2)
+    assert w.reduce(agg.Linfnorm).new() == np.abs(ints).max()
+    assert w.reduce(agg.L1norm).new() == np.abs(ints).sum()
+
+
 def test_reduce_agg_argminmax(v):
-    assert v.reduce(agg.ss.argmin).new() == 6
-    assert v.reduce(agg.ss.argmax).new() == 4
+    assert v.reduce(agg.argmin).new() == 6
+    assert v.reduce(agg.argmax).new() == 4
+    for size in [4, 0]:
+        empty = Vector(int, size=size)
+        for aggr in [agg.argmin, agg.argmax, agg.first_index, agg.last_index]:
+            assert empty.reduce(aggr).new().is_empty
 
     silly = agg.Aggregator(
         "silly",
-        composite=[agg.ss.argmin, agg.ss.argmax],
+        composite=[agg.argmin, agg.argmax],
         finalize=lambda x, y, opts: binary.plus(x & y),
-        types=[agg.ss.argmin],
+        types=[agg.argmin],
     )
     s = v.reduce(silly).new()
     assert s == 10
 
 
-@pytest.mark.skipif("not suitesparse")
 def test_reduce_agg_firstlast(v):
-    empty = Vector(int, size=4)
-    assert empty.reduce(agg.ss.first).new().is_empty
-    assert empty.reduce(agg.ss.last).new().is_empty
+    for size in [4, 0]:
+        empty = Vector(int, size=size)
+        assert empty.reduce(agg.first).new().is_empty
+        assert empty.reduce(agg.last).new().is_empty
 
-    assert v.reduce(agg.ss.first).new() == 1
-    assert v.reduce(agg.ss.last).new() == 0
+    assert v.reduce(agg.first).new() == 1
+    assert v.reduce(agg.last).new() == 0
+    # The string "first" is the Aggregator, since `binary.first` has no Monoid
+    assert v.reduce("first").new() == 1
+    assert v.reduce("last").new() == 0
 
     silly = agg.Aggregator(
         "silly",
-        composite=[agg.ss.first, agg.ss.last],
+        composite=[agg.first, agg.last],
         finalize=lambda x, y, opts: binary.plus(x & y),
-        types=[agg.ss.first],
+        types=[agg.first],
     )
     s = v.reduce(silly).new()
     assert s == 1
+    for size in [4, 0]:
+        assert Vector(int, size=size).reduce(silly).new().is_empty
 
 
-@pytest.mark.skipif("not suitesparse")
 def test_reduce_agg_firstlast_index(v):
-    assert v.reduce(agg.ss.first_index).new() == 1
-    assert v.reduce(agg.ss.last_index).new() == 6
+    assert v.reduce(agg.first_index).new() == 1
+    assert v.reduce(agg.last_index).new() == 6
 
     silly = agg.Aggregator(
         "silly",
-        composite=[agg.ss.first_index, agg.ss.last_index],
+        composite=[agg.first_index, agg.last_index],
         finalize=lambda x, y, opts: binary.plus(x & y),
-        types=[agg.ss.first_index],
+        types=[agg.first_index],
     )
     s = v.reduce(silly).new()
     assert s == 7
 
 
+def test_reduce_agg_position_int32_large():
+    """Positions of 2**31 or more come back exact when the values are INT32."""
+    big = 2**40
+    v = Vector.from_coo([big, big + 5], [7, 3], dtype="INT32", size=2**41)
+    for aggr, expected in [
+        (agg.first_index, big),
+        (agg.last_index, big + 5),
+        (agg.argmin, big + 5),
+        (agg.argmax, big),
+    ]:
+        result = v.reduce(aggr).new()
+        assert result.dtype == dtypes.INT64
+        assert result == expected
+    assert v.reduce(agg.first).new() == 7
+    assert v.reduce(agg.last).new() == 3
+
+
+def test_reduce_agg_position_accum(v):
+    """The position aggregators accumulate into a Scalar."""
+    for aggr in [agg.argmin, agg.argmax, agg.first, agg.last, agg.first_index, agg.last_index]:
+        expected = v.reduce(aggr).new().value + 10
+        for is_cscalar in [True, False]:
+            s = Scalar.from_value(10, is_cscalar=is_cscalar)
+            s(accum=binary.plus) << v.reduce(aggr)
+            assert s == expected
+
+
+def test_reduce_agg_strings(v):
+    """A string names the Aggregator when the BinaryOp of that name has no Monoid."""
+    assert v.reduce("hypot").new() == v.reduce(agg.hypot).new()
+    assert v.reduce("first_index").new() == v.reduce(agg.first_index).new()
+    # `binary.max` has a Monoid
+    assert v.reduce("max").new() == v.reduce(monoid.max).new()
+
+
 def test_reduce_agg_empty():
-    v = Vector("UINT8", size=3)
-    for attr, aggr in vars(agg).items():
-        if not isinstance(aggr, agg.Aggregator):
-            continue
-        s = v.reduce(aggr).new(name=attr)
-        assert compute(s.value) is None
+    """Each aggregator returns an empty result on an empty Vector, which empties a Scalar."""
+    for size in [3, 0]:
+        v = Vector("UINT8", size=size)
+        for attr, aggr in op_items(agg):
+            if not isinstance(aggr, agg.Aggregator):
+                continue
+            s = v.reduce(aggr).new(name=attr)
+            assert compute(s.value) is None
+            for is_cscalar in [True, False]:
+                t = Scalar.from_value(1, dtype=s.dtype, is_cscalar=is_cscalar)
+                t << v.reduce(aggr)
+                assert t.is_empty
 
 
 def test_reduce_coerce_dtype(v):
@@ -1082,6 +1370,78 @@ def test_isclose(v):
     assert u7.isclose(u7, rel_tol=1e-8)
     u4b = Vector.from_coo([1, 3, 4, 5], [1.0, 1.0, 2.0, 0.0], size=u4.size)
     assert not u4.isclose(u4b)
+
+
+def test_isclose_infinity():
+    # As in math.isclose, an infinity is close only to itself. Regression: it was close to
+    # every number (abs(inf - y) is inf, and so is rel_tol * inf), with Numba and without.
+    from graphblas.core.vector import _isclose_recipe
+
+    values = [math.inf, -math.inf, 1.0, 0.0, math.nan]
+    for x, y in itertools.product(values, repeat=2):
+        left = Vector.from_coo([0, 2], [x, 5.0], size=3)
+        right = Vector.from_coo([0, 2], [y, 5.0], size=3)
+        for abs_tol in [0.0, math.inf]:
+            expected = math.isclose(x, y, rel_tol=1e-7, abs_tol=abs_tol)
+            if supports_udfs:
+                assert left.isclose(right, abs_tol=abs_tol) is expected, (x, y)
+            assert _isclose_recipe(left, right, 1e-7, abs_tol) is expected, (x, y)
+
+
+# (x's dtype, y's dtype, x, y, rel_tol): cases where x - y or abs(x) wraps in an integer
+# type, which made at least one of isclose's paths wrong. The values are far enough apart
+# (or exactly on the tolerance) that FP64 gives math.isclose's answer too.
+ISCLOSE_WRAPPING_CASES = [
+    ("UINT64", "UINT64", 0, 2**64 - 1, 1e-7),
+    ("UINT64", "UINT64", 2**63, 2**64 - 1, 1e-7),
+    ("UINT32", "UINT32", 5, 6, 0.5),
+    ("UINT8", "UINT8", 5, 6, 0.5),
+    ("UINT8", "UINT64", 0, 2**64 - 1, 1e-7),
+    ("INT64", "INT64", -(2**63), 2**63 - 1, 1e-7),
+    ("INT64", "INT64", -(2**63), 0, 1.0),
+    ("INT8", "INT8", -128, 127, 0.5),
+    ("INT8", "INT8", -128, 0, 1.0),
+    ("INT8", "INT64", 0, -(2**63), 1e-7),
+    ("INT8", "UINT64", -1, 2**64 - 1, 1e-7),
+]
+
+
+def test_isclose_integers_do_not_wrap():
+    from graphblas.core.vector import _isclose_recipe
+
+    for xtype, ytype, x, y, rel_tol in ISCLOSE_WRAPPING_CASES:
+        expected = math.isclose(x, y, rel_tol=rel_tol)
+        for (lt, lv), (rt, rv) in [((xtype, x), (ytype, y)), ((ytype, y), (xtype, x))]:
+            left = Vector.from_coo([0, 2], [lv, 5], dtype=lt, size=3)
+            right = Vector.from_coo([0, 2], [rv, 5], dtype=rt, size=3)
+            if supports_udfs:
+                assert left.isclose(right, rel_tol=rel_tol) is expected, (lt, lv, rt, rv)
+            assert _isclose_recipe(left, right, rel_tol, 0.0) is expected, (lt, lv, rt, rv)
+
+
+@pytest.mark.skipif("not dtypes._supports_complex")
+def test_isclose_complex():
+    # Regression: without Numba, isclose kept only the real part of x - y, so 0 was close
+    # to 1j
+    from graphblas.core.vector import _isclose_recipe
+
+    values = [0j, 1j, -1j, 1 + 1j, 3 + 4j, 3 + 4.000001j]
+    for x, y in itertools.product(values, repeat=2):
+        expected = cmath.isclose(x, y, rel_tol=1e-6)
+        left = Vector.from_coo([0, 2], [x, 5], dtype="FC64", size=3)
+        right = Vector.from_coo([0, 2], [y, 5], dtype="FC64", size=3)
+        if supports_udfs:
+            assert left.isclose(right, rel_tol=1e-6) is expected, (x, y)
+        assert _isclose_recipe(left, right, 1e-6, 0.0) is expected, (x, y)
+    # abs(x) and abs(y) are computed in the type of x - y, here FC64. Regression: abs(1 + 1j)
+    # in FC32 is smaller than in FC64, so this case, exactly on the tolerance, was not close
+    left = Vector.from_coo([0], [0.0])
+    right = Vector.from_coo([0], [1 + 1j], dtype="FC32")
+    expected = cmath.isclose(0.0, complex(np.complex64(1 + 1j)), rel_tol=1.0)
+    assert expected
+    if supports_udfs:
+        assert left.isclose(right, rel_tol=1.0) is expected
+    assert _isclose_recipe(left, right, 1.0, 0.0) is expected
 
 
 def test_binary_op(v):
@@ -1476,6 +1836,342 @@ def test_ss_nbytes(v):
     assert v.ss.nbytes > 0
 
 
+def test_python_number_is_weak_beside_builtin_dtypes():
+    """A Python number takes a built-in collection's dtype when that kind holds it (NEP 50).
+
+    python-graphblas applies numpy 2's rule itself, so the result does not depend on
+    the installed numpy. numpy scalars and Scalars keep their dtype. Regression: the
+    result depended on numpy's version, so ``int8_vec + 300`` wrapped and
+    ``int8_vec < 300`` compared with 44.
+    """
+    i8 = Vector.from_coo([0, 1], [100, -100], dtype=dtypes.INT8)
+    u8 = Vector.from_coo([0, 1], [0, 200], dtype=dtypes.UINT8)
+    f32 = Vector.from_coo([0, 1], [0.1, 1.5], dtype=dtypes.FP32)
+    u64 = Vector.from_coo([0, 1], [0, 2**63], dtype=dtypes.UINT64)
+    bools = Vector.from_coo([0, 1], [True, False])
+    for expr, dtype, values in [
+        (i8 + 1, dtypes.INT8, [101, -99]),
+        (1 + i8, dtypes.INT8, [101, -99]),
+        (i8 + True, dtypes.INT8, [101, -99]),
+        (binary.plus(i8, 1), dtypes.INT8, [101, -99]),
+        (i8.apply(binary.minus, left=1), dtypes.INT8, [-99, 101]),
+        (i8.apply(monoid.max, right=1), dtypes.INT8, [100, 1]),
+        (i8.apply("+", right=1), dtypes.INT8, [101, -99]),
+        (1 - u8, dtypes.UINT8, [1, 57]),  # wraps, as numpy 2 does
+        (i8 * 0.5, dtypes.FP64, [50, -50]),
+        (u64 + 1, dtypes.UINT64, [1, 2**63 + 1]),
+        (bools + 1, dtypes.INT64, [2, 1]),
+        (f32 * 2, dtypes.FP32, [np.float32(0.2), 3]),
+        # Strong: numpy scalars, Scalars, and the literal of a typed op
+        (i8 + np.int64(1), dtypes.INT64, [101, -99]),
+        (i8 + Scalar.from_value(1), dtypes.INT64, [101, -99]),
+        (binary.plus["INT64"](i8, 1), dtypes.INT64, [101, -99]),
+        (binary.plus["FP64"](i8, 300), dtypes.FP64, [400, 200]),
+    ]:
+        assert expr.dtype == dtype
+        assert expr.new().to_coo()[1].tolist() == values
+    assert (f32 * 0.5).dtype == dtypes.FP32
+    if dtypes._supports_complex:
+        assert (f32 + 1j).dtype == dtypes.FC32
+    else:
+        # Without complex types, a complex number keeps its own type, which plus does not
+        # accept, and which compares only with itself.
+        for expr in [lambda: f32 + 1j, lambda: f32 == 1j]:
+            with pytest.raises(KeyError, match="does not work with"):
+                expr()
+    s8 = Scalar.from_value(100, dtype=dtypes.INT8)
+    assert (s8 + 1).new().dtype == (1 + s8).new().dtype == dtypes.INT8
+    assert (Scalar.from_value(0.5, dtype=dtypes.FP32) * 0.5).new().dtype == dtypes.FP32
+    A = Matrix.from_coo([0], [0], [100], dtype=dtypes.INT8)
+    assert (A * 2).dtype == dtypes.INT8
+    # With a bool, an int is INT64 and must fit it, as in numpy's ``bools & 2**70``.
+    exprs = [
+        lambda: i8 + 300,
+        lambda: u8 + -1,
+        lambda: s8 * 300,
+        lambda: bools + 2**70,
+        lambda: bools.apply(binary.band, right=2**70),
+    ]
+    if supports_udfs:  # integer floordiv is a Numba op
+        exprs.append(lambda: i8 // 300)
+    for expr in exprs:
+        with pytest.raises(OverflowError, match="out of bounds"):
+            expr()
+    # truediv gives FP64 whatever the int, so an int out of range does not raise:
+    # numpy divides integers in float64 too.
+    assert (i8 / 300).dtype == (300 / i8).dtype == dtypes.FP64
+    assert (i8 / 300).new().to_coo()[1].tolist() == [100 / 300, -100 / 300]
+    # A float too large for FP32 becomes infinity with a warning, as in numpy 2.
+    with pytest.warns(RuntimeWarning, match="overflow encountered in cast") as record:
+        result = (f32 + 1e300).new()
+    assert result.dtype == dtypes.FP32
+    assert np.isinf(result.to_coo()[1]).all()
+    assert {w.filename for w in record} == {__file__}
+    with pytest.warns(RuntimeWarning, match="overflow encountered in cast"):
+        assert np.isinf((f32 + 2**200).new().to_coo()[1]).all()  # an int too
+    # A comparison keeps no result type, so an int out of range compares exactly.
+    assert (i8 < 300).new().to_coo()[1].tolist() == [True, True]
+    assert (i8 == 300).new().to_coo()[1].tolist() == [False, False]
+    assert (u8 > -1).new().to_coo()[1].tolist() == [True, True]
+    assert i8.apply(indexunary.valuelt, 300).new().to_coo()[1].tolist() == [True, True]
+    assert (f32 == 0.1).new().to_coo()[1].tolist() == [True, False]  # compared as float32
+    # A float too large for FP32 is infinity in a comparison too, with a warning, as in
+    # numpy 2 (unlike an int out of range, which compares exactly). The Scalar's == warns
+    # once, at the caller's line.
+    finf = Vector.from_coo([0, 1], [np.inf, 1], dtype=dtypes.FP32)
+    with pytest.warns(RuntimeWarning, match="overflow encountered in cast") as record:
+        assert (finf == 1e300).new().to_coo()[1].tolist() == [True, False]
+    assert {w.filename for w in record} == {__file__}
+    with pytest.warns(RuntimeWarning, match="overflow encountered in cast") as record:
+        assert Scalar.from_value(np.inf, dtype=dtypes.FP32) == 1e300
+    assert [w.filename for w in record] == [__file__]
+    # ewise_union defaults and fill values follow the rule too.
+    w8 = Vector.from_coo([1], [1], dtype=dtypes.INT8, size=2)
+    assert i8.ewise_union(w8, binary.plus, 0, 0).dtype == dtypes.INT8
+    assert i8.ewise_union(w8, binary.plus, 0.5, 0).dtype == dtypes.FP64
+    assert i8.ewise_union(w8, "<", 0, 300).new().to_coo()[1].tolist() == [True, True]
+    sparse = Vector.from_coo([0], [5], dtype=dtypes.INT8, size=2)
+    assert sparse.to_dense(fill_value=0).dtype == np.int8
+    assert sparse.to_dense(fill_value=300).tolist() == [5, 300]  # widened, not lost
+    sparse32 = Vector.from_coo([0], [5], dtype=dtypes.FP32, size=2)
+    assert sparse32.to_dense(fill_value=0.5).dtype == np.float32
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert sparse32.to_dense(fill_value=1e300).tolist() == [5, 1e300]  # widened
+        assert sparse32.to_dense(fill_value=2**200).tolist() == [5, 2.0**200]
+    # A thunk that is not compared with the values keeps its own type.
+    assert i8.select(select.rowle, 2**40).new().nvals == 2
+    if supports_udfs:
+        above = indexunary.register_anonymous(lambda x, i, j, thunk: x > thunk)
+        assert i8.apply(above, 300).new().to_coo()[1].tolist() == [False, False]
+        # A user's BinaryOp computes in the collection's type, as plus does.
+        plus = binary.register_anonymous(lambda x, y: x + y)
+        with pytest.raises(OverflowError, match="out of bounds"):
+            i8.apply(plus, right=300)
+        # An op whose result has another type, as truediv's and a comparison's do, accepts
+        # an int out of range exactly, as numpy does: a parameterized op, a user's op, and
+        # the instances a parameterized op makes. Regression: these raised OverflowError.
+        gt = binary.register_anonymous(lambda x, y: x > y)
+        for op, values in [
+            (binary.isclose, [False, False]),
+            (binary.isclose(0.1), [False, False]),
+            (gt, [False, False]),
+        ]:
+            assert i8.apply(op, right=300).new().to_coo()[1].tolist() == values
+            assert i8.apply(op, left=-300).new().to_coo()[1].tolist() == values
+        result = i8.ewise_union(w8, binary.isclose, 0, 300).new()
+        assert result.to_coo()[1].tolist() == [False, False]
+        # A user's op named like a comparison is not one, so the int is not made infinity,
+        # and the results are numpy's. Regression: these gave [-inf, -inf] and [True, True].
+
+        def ge(x, y):
+            return x * 1.0 - y
+
+        def eq(x, y):
+            return y - x > 250
+
+        result = i8.apply(binary.register_anonymous(ge), right=300).new()
+        assert result.to_coo()[1].tolist() == [-200.0, -400.0]
+        result = i8.apply(binary.register_anonymous(eq), right=300).new()
+        assert result.to_coo()[1].tolist() == [False, True]
+        # Where the op and the int would compute in a float type, which rounds an int
+        # beyond 64 bits, a user's op raises; a built-in op that computes in float anyway
+        # does not. Regression: the user's op gave [False, True], as 2**63 - 1 < 2**63 is
+        # False in FP64.
+        i64 = Vector.from_coo([0, 1], [2**63 - 1, 0], dtype=dtypes.INT64)
+        u64 = Vector.from_coo([0, 1], [2**64 - 1, 0], dtype=dtypes.UINT64)
+        lt = binary.register_anonymous(lambda x, y: x < y)
+        if not hasattr(binary, "_test_weak_lt"):
+            binary.register_new("_test_weak_lt", lambda x, y: x < y)
+        for vec, value in [(i64, 2**63), (i64, -(2**63) - 1), (u64, 2**64)]:
+            for op in [lt, binary._test_weak_lt]:
+                with pytest.raises(OverflowError, match="out of bounds"):
+                    vec.apply(op, right=value)
+            assert vec.apply(binary.lt, right=value).new().to_coo()[1].tolist() == [value > 0] * 2
+        result = i64.apply(binary.isclose, right=2**63).new()
+        assert result.to_coo()[1].tolist() == [True, False]  # as numpy's isclose
+        # Built-in ops made outside register_new (truediv) or on first use (binom) count
+        # as built-in too, so truediv computes with a 64-bit int as numpy divides.
+        # Regression: these raised OverflowError.
+        assert (i64 / 2**63).new().to_coo()[1].tolist() == [1.0, 0.0]
+        assert (u64 / -1).new().to_coo()[1].tolist() == [-(2.0**64), 0.0]
+        assert (i8 / 2**70).new().to_coo()[1].tolist() == [100 / 2**70, -100 / 2**70]
+        from graphblas.core.literals import _is_builtin_op
+
+        assert all(
+            _is_builtin_op(op)
+            for op in [binary.truediv, binary.rtruediv, binary.cdiv, binary.binom]
+        )
+    # Typed scalars promote as numpy 2 promotes them.
+    assert dtypes.unify(dtypes.INT8, dtypes.INT64, is_right_scalar=True) == dtypes.INT64
+
+
+def test_python_int_beyond_64_bit_element_compares_exactly():
+    """A Python int beyond a 64-bit integer element's range compares exactly, as in numpy 2.
+
+    It compares as infinity of its sign. A type that can store both would round
+    them: in FP64, the INT64 ``2**63 - 1`` and the int ``2**63`` are equal, so
+    ``int64_vec < 2**63`` would be False.
+    """
+    compare = {
+        "eq": lambda x, y: x == y,
+        "ne": lambda x, y: x != y,
+        "lt": lambda x, y: x < y,
+        "le": lambda x, y: x <= y,
+        "gt": lambda x, y: x > y,
+        "ge": lambda x, y: x >= y,
+    }
+    i64_values = [-(2**63), -(2**63) + 1, 0, 2**63 - 2, 2**63 - 1]
+    u64_values = [0, 2**63, 2**64 - 2, 2**64 - 1]
+    i64 = Vector.from_coo(range(5), i64_values, dtype=dtypes.INT64)
+    u64 = Vector.from_coo(range(4), u64_values, dtype=dtypes.UINT64)
+    for vec, values, numbers in [
+        (i64, i64_values, [2**63, -(2**63) - 1, 2**64, -(2**64), 10**400]),
+        (u64, u64_values, [2**64, 2**64 + 1, -1, -(10**400)]),
+    ]:
+        empty = Vector(vec.dtype, size=vec.size)
+        for name, py_op in compare.items():
+            for number in numbers:
+                expected = [py_op(x, number) for x in values]
+                for expr in [
+                    py_op(vec, number),
+                    vec.apply(getattr(binary, name), right=number),
+                    vec.apply(getattr(indexunary, f"value{name}"), number),
+                    vec.ewise_union(empty, getattr(binary, name), 0, number),
+                ]:
+                    assert expr.new().to_coo()[1].tolist() == expected
+                kept = vec.select(getattr(select, f"value{name}"), number).new()
+                assert kept.to_coo()[0].tolist() == [i for i, x in enumerate(expected) if x]
+                flipped = py_op(number, vec).new()
+                assert flipped.to_coo()[1].tolist() == [py_op(number, x) for x in values]
+    A = Matrix.from_coo([0, 1], [0, 1], [2**63 - 1, -(2**63)])
+    assert (A < 2**63).new().to_coo()[2].tolist() == [True, True]
+    assert (A == -(2**63) - 1).new().to_coo()[2].tolist() == [False, False]
+    s = Scalar.from_value(2**63 - 1)
+    assert (s == 2**63) is False
+    assert s != 2**63
+    assert (s < 2**63).new().value
+    assert (Scalar.from_value(2**64 - 1, dtype=dtypes.UINT64) == 2**64) is False
+    # A float element compares with the int as a float, as numpy 2 does.
+    assert (Vector.from_coo([0], [2.0**63]) == 2**63 + 1).new().to_coo()[1].tolist() == [True]
+
+
+def test_select_value_thunk_of_another_type():
+    """Select with a value op compares exactly when the thunk's type differs from the values'.
+
+    python-graphblas compares in the values' own type, with a thunk that keeps the
+    same elements; ``select._value_select_in_own_type`` says why. Casting both to the
+    op's type, as SuiteSparse:GraphBLAS 10.5.2 does, would round the ``2**53 + 1``
+    thunks below to ``2**53`` and keep that element.
+    """
+    i8 = Vector.from_coo([0, 1, 2, 3], [-5, 1, 2, 100], dtype=dtypes.INT8)
+    u8 = Vector.from_coo([0, 1], [0, 255], dtype=dtypes.UINT8)
+    f32 = Vector.from_coo([0, 1, 2], [np.float32(0.1), 1.0, np.nan], dtype=dtypes.FP32)
+    bools = Vector.from_coo([0, 1], [False, True])
+    for x, op, thunk, kept in [
+        (i8, select.valueeq, 1.0, [1]),
+        (i8, select.valueeq, 356, []),
+        (i8, select.valuene, 356, [0, 1, 2, 3]),
+        (i8, select.valuelt, 300, [0, 1, 2, 3]),
+        (i8, select.valuege, 2.5, [3]),
+        (i8, select.valuele, 2.5, [0, 1, 2]),
+        (i8, select.valuegt, -300, [0, 1, 2, 3]),
+        (i8, select.valuegt, np.nan, []),
+        (i8, select.valuene, np.nan, [0, 1, 2, 3]),
+        (i8, select.valuelt, np.inf, [0, 1, 2, 3]),
+        (i8, select.valuege, np.inf, []),
+        (i8, select.valuele, -np.inf, []),
+        (i8, indexunary.valueeq, np.float64(2.0), [2]),
+        (i8, select.valueeq, Scalar.from_value(1.0), [1]),
+        (i8, select.valuelt, Scalar.from_value(300, dtype=dtypes.INT64), [0, 1, 2, 3]),
+        (u8, select.valuelt, np.int64(-1), []),
+        (u8, select.valuegt, np.int64(-1), [0, 1]),
+        (bools, select.valueeq, 256, []),
+        (bools, select.valueeq, 1, [1]),
+        # A strong FP64 thunk compares in FP64: float32(0.1) is not 0.1.
+        (f32, select.valueeq, np.float64(0.1), []),
+        (f32, select.valuegt, np.float64(0.1), [0, 1]),
+        (f32, select.valuene, np.float64(0.1), [0, 1, 2]),
+        (f32, select.valuelt, np.float64(np.nan), []),
+        (f32, select.valuene, np.float64(np.nan), [0, 1, 2]),
+        # A Python float with FP32 values is FP32 (NEP 50), as numpy compares it.
+        (f32, select.valueeq, 0.1, [0]),
+    ]:
+        assert x.select(op, thunk).new().to_coo()[0].tolist() == kept, (x.dtype, op, thunk)
+    if dtypes._supports_complex:
+        # A real value equals a complex one only when its imaginary part is 0, and
+        # a complex value equals a thunk of another type only when that converts
+        # exactly. Complex values have no order, so only valueeq and valuene apply.
+        fc32 = Vector.from_coo(
+            [0, 1, 2, 3, 4, 5, 6],
+            [1, 2 + 1j, 3, np.nan, np.complex64(0.1), np.inf, np.complex64(1 + 0.1j)],
+            dtype=dtypes.FC32,
+        )
+        fc64 = Vector.from_coo([0, 1, 2], [1, 2 + 1j, 0.1], dtype=dtypes.FC64)
+        # Compared exactly, as floats are: 2**53 + 1 is not the float it rounds to.
+        big32 = Vector.from_coo([0, 1], [2**53, 2**24], dtype=dtypes.FC32)
+        bigf32 = Vector.from_coo([0, 1], [2**53, 2**24], dtype=dtypes.FP32)
+        for x, op, thunk, kept in [
+            (i8, select.valueeq, 1 + 0j, [1]),
+            (i8, select.valueeq, 1 + 2j, []),
+            (i8, select.valuene, 1 + 2j, [0, 1, 2, 3]),
+            (f32, select.valueeq, np.complex64(1), [1]),
+            (f32, select.valueeq, np.complex128(0.1), []),  # float32(0.1) is not 0.1
+            (f32, select.valuene, np.complex128(1 + 2j), [0, 1, 2]),
+            (fc32, select.valueeq, np.complex128(1), [0]),
+            (fc32, select.valueeq, np.complex128(2 + 1j), [1]),
+            (fc32, select.valueeq, np.complex64(2 + 1j), [1]),
+            (fc32, select.valueeq, 3, [2]),
+            (fc32, select.valuene, np.complex128(2 + 1j), [0, 2, 3, 4, 5, 6]),
+            (fc32, select.valueeq, np.float64(3), [2]),
+            (fc32, select.valueeq, np.int64(3), [2]),
+            (fc32, select.valuene, np.int64(3), [0, 1, 3, 4, 5, 6]),
+            (fc32, select.valueeq, np.complex64(0.1), [4]),
+            (fc32, select.valueeq, np.complex128(0.1), []),  # complex64(0.1) is not 0.1
+            (fc32, select.valuene, np.complex128(0.1), [0, 1, 2, 3, 4, 5, 6]),
+            (fc32, select.valueeq, np.complex128(complex(np.nan, 0)), []),
+            (fc32, select.valueeq, np.float64(np.inf), [5]),
+            (fc32, select.valueeq, np.complex128(1e300), []),  # inf as complex64, not 1e300
+            (fc32, select.valuene, np.complex128(1e300), [0, 1, 2, 3, 4, 5, 6]),
+            (fc32, select.valueeq, np.complex64(1 + 0.1j), [6]),
+            (fc32, select.valueeq, np.complex128(1 + 0.1j), []),  # in the imaginary part
+            (fc32, indexunary.valueeq, np.complex128(2 + 1j), [1]),
+            (fc32, select.valueeq, Scalar.from_value(np.complex128(2 + 1j)), [1]),
+            (big32, select.valueeq, np.int64(2**53), [0]),
+            (big32, select.valueeq, np.int64(2**53 + 1), []),
+            (bigf32, select.valueeq, np.int64(2**53 + 1), []),
+            (fc64, select.valueeq, np.complex128(2 + 1j), [1]),
+            (fc64, select.valueeq, np.complex64(0.1), []),  # complex64(0.1) is not 0.1
+            (fc64, select.valueeq, np.float64(0.1), [2]),
+            (fc64, select.valuene, np.int64(1), [1, 2]),
+            (fc64, select.valueeq, 1, [0]),
+        ]:
+            assert x.select(op, thunk).new().to_coo()[0].tolist() == kept, (x.dtype, op, thunk)
+        with pytest.raises(KeyError, match="valuelt does not work with FC64"):
+            fc32.select(select.valuelt, np.complex128(1))
+        C = Matrix.from_coo([0, 0, 1], [0, 1, 1], [1, 2 + 1j, 3], dtype=dtypes.FC32)
+        equal = C.select(select.valueeq, np.complex128(2 + 1j)).new()
+        assert equal.to_coo()[2].tolist() == [2 + 1j]
+        assert C.select(select.valuene, np.int64(3)).new().nvals == 2
+    # A float64 too large for FP32 is compared as it is, without numpy's overflow warning.
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        for op, thunk, kept in [
+            (select.valueeq, 1e300, []),
+            (select.valuene, 1e300, [0, 1, 2]),
+            (select.valuelt, 1e300, [0, 1]),
+            (select.valuegt, 1e300, []),
+            (select.valuegt, -1e300, [0, 1]),
+        ]:
+            selected = f32.select(op, np.float64(thunk)).new().to_coo()[0].tolist()
+            assert selected == kept, (op, thunk)
+    with pytest.raises(EmptyObject):
+        i8.select(select.valueeq, Scalar(dtypes.INT64)).new()
+    A = Matrix.from_coo([0, 0, 1], [0, 1, 1], [1, 100, -5], dtype=dtypes.INT8)
+    assert A.select(select.valueeq, 1.0).new().to_coo()[2].tolist() == [1]
+    assert A.select(select.valuelt, 300).new().nvals == 3
+
+
 def test_inner(v):
     R = Matrix(v.dtype, nrows=1, ncols=v.size)  # row vector
     C = Matrix(v.dtype, nrows=v.size, ncols=1)  # column vector
@@ -1532,6 +2228,8 @@ def test_outer(v):
 
 @autocompute
 def test_auto(v):
+    from graphblas.core.infix import VectorEwiseMultExpr
+
     v = v.dup(dtype=bool)
     expected = binary.land(v & v).new()
     assert 0 not in expected
@@ -1579,16 +2277,26 @@ def test_auto(v):
             "__rand__",
             "__ror__",
         ]:
+            # print(type(expr).__name__, method)
             val1 = getattr(expected, method)(expected).new()
-            val2 = getattr(expected, method)(expr)
-            val3 = getattr(expr, method)(expected)
-            val4 = getattr(expr, method)(expr)
-            assert val1.isequal(val2)
-            assert val1.isequal(val3)
-            assert val1.isequal(val4)
-            assert val1.isequal(val2.new())
-            assert val1.isequal(val3.new())
-            assert val1.isequal(val4.new())
+            if method in {"__or__", "__ror__"} and type(expr) is VectorEwiseMultExpr:
+                # Doing e.g. `plus(x & y | z)` isn't allowed; make user be explicit
+                with pytest.raises(TypeError):
+                    val2 = getattr(expected, method)(expr)
+                with pytest.raises(TypeError):
+                    val3 = getattr(expr, method)(expected)
+                with pytest.raises(TypeError):
+                    val4 = getattr(expr, method)(expr)
+            else:
+                val2 = getattr(expected, method)(expr)
+                assert val1.isequal(val2)
+                assert val1.isequal(val2.new())
+                val3 = getattr(expr, method)(expected)
+                assert val1.isequal(val3)
+                assert val1.isequal(val3.new())
+                val4 = getattr(expr, method)(expr)
+                assert val1.isequal(val4)
+                assert val1.isequal(val4.new())
         s1 = expected.reduce(monoid.lor).new()
         s2 = expr.reduce(monoid.lor)
         assert s1.isequal(s2.new())
@@ -1629,6 +2337,7 @@ def test_expr_is_like_vector(v):
         "__call__",
         "__del__",
         "__delitem__",
+        "__getattr__",
         "__lshift__",
         "__setitem__",
         "_assign_element",
@@ -1648,11 +2357,10 @@ def test_expr_is_like_vector(v):
         "from_dict",
         "from_pairs",
         "from_scalar",
-        "from_values",
         "resize",
         "update",
     }
-    ignore = {"__sizeof__"}
+    ignore = {"__sizeof__", "_ewise_add", "_ewise_mult", "_ewise_union", "_inner", "_vxm"}
     assert attrs - expr_attrs - ignore == expected, (
         "If you see this message, you probably added a method to Vector.  You may need to "
         "add an entry to `vector` or `matrix_vector` set in `graphblas.core.automethods` "
@@ -1680,6 +2388,7 @@ def test_index_expr_is_like_vector(v):
     expected = {
         "__del__",
         "__delitem__",
+        "__getattr__",
         "__setitem__",
         "_assign_element",
         "_delete_element",
@@ -1698,10 +2407,9 @@ def test_index_expr_is_like_vector(v):
         "from_dict",
         "from_pairs",
         "from_scalar",
-        "from_values",
         "resize",
     }
-    ignore = {"__sizeof__"}
+    ignore = {"__sizeof__", "_ewise_add", "_ewise_mult", "_ewise_union", "_inner", "_vxm"}
     assert attrs - expr_attrs - ignore == expected, (
         "If you see this message, you probably added a method to Vector.  You may need to "
         "add an entry to `vector` or `matrix_vector` set in `graphblas.core.automethods` "
@@ -1985,13 +2693,6 @@ def test_ss_split(v):
     assert x2.name == "split_1"
 
 
-def test_deprecated(v):
-    with pytest.warns(DeprecationWarning):
-        v.to_values()
-    with pytest.warns(DeprecationWarning):
-        Vector.from_values([1], [2])
-
-
 def test_ndim(A, v):
     assert v.ndim == 1
     assert v.ewise_mult(v).ndim == 1
@@ -2077,11 +2778,12 @@ def test_udt():
     assert s == t
     t = v.reduce(monoid.any, allow_empty=False).new()
     assert s == t
-    v << binary.first(1, v)
+    # A literal fills every field by type; an int does not fit the bool field, True does.
+    v << binary.first(True, v)
     assert v.isequal(ones)
     v << binary.first(s, v)
     assert v.isequal(zeros)
-    v << binary.second(v, (1, 1))
+    v << binary.second(v, (True, 1))
     assert v.isequal(ones)
     v << binary.second(v, s)
     assert v.isequal(zeros)
@@ -2092,14 +2794,14 @@ def test_udt():
     assert v.reduce(agg.any_value).new() == s
     assert v.reduce(agg.exists).new() == 1
     assert v.reduce(agg.count).new() == 3
+    assert v.reduce(agg.first).new() == s
+    assert v.reduce(agg.last).new() == s
+    assert v.reduce(agg.first_index).new() == 0
+    assert v.reduce(agg.last_index).new() == 2
     if suitesparse:
         result = unary.ss.positioni(v).new()
         expected = Vector.from_coo([0, 1, 2], [0, 1, 2])
         assert result.isequal(expected)
-        assert v.reduce(agg.ss.first).new() == s
-        assert v.reduce(agg.ss.last).new() == s
-        assert v.reduce(agg.ss.first_index).new() == 0
-        assert v.reduce(agg.ss.last_index).new() == 2
         result = binary.ss.firsti(v & v).new()
         assert result.isequal(expected)
         result = semiring.ss.min_firsti(v @ v).new()
@@ -2107,9 +2809,7 @@ def test_udt():
         info = v.ss.export()
         result = Vector.ss.import_any(**info)
         assert result.isequal(v)
-    aggs = [agg.any_value, agg.count]
-    if suitesparse:
-        aggs.extend([agg.ss.first, agg.ss.last, agg.ss.first_index, agg.ss.last_index])
+    aggs = [agg.any_value, agg.count, agg.first, agg.last, agg.first_index, agg.last_index]
     for aggop in aggs:
         v.reduce(aggop).new()
     v.clear()
@@ -2172,9 +2872,7 @@ def test_udt():
     assert s == t
     assert t == s
     # Just make sure these work
-    aggs = [agg.any_value, agg.count]
-    if suitesparse:
-        aggs.extend([agg.ss.first, agg.ss.last, agg.ss.first_index, agg.ss.last_index])
+    aggs = [agg.any_value, agg.count, agg.first, agg.last, agg.first_index, agg.last_index]
     for aggop in aggs:
         v.reduce(aggop).new()
     v.clear()
@@ -2186,28 +2884,20 @@ def test_udt():
         assert v.isequal(vv, check_dtype=True)
 
     long_dtype = np.dtype([("x", np.bool_), ("y" * 1000, np.float64)], align=True)
-    if suitesparse:
-        with pytest.warns(UserWarning, match="too large"):
-            long_udt = dtypes.register_anonymous(long_dtype)
-    else:
-        # UDTs don't currently have a name in vanilla GraphBLAS
-        long_udt = dtypes.register_anonymous(long_dtype)
+    long_udt = dtypes.register_anonymous(long_dtype)
     v = Vector(long_udt, size=3)
     v[0] = 0
     v[1] = (1, 5.6)
     if suitesparse:
         vv = Vector.ss.deserialize(v.ss.serialize(), dtype=long_udt)
         assert v.isequal(vv, check_dtype=True)
+        # The dtype's name is too long to store in the blob, so dtype= is needed. Parsing
+        # the name that is stored raises SyntaxError.
         with pytest.raises(SyntaxError):
-            # The size of the UDT name is limited
             Vector.ss.deserialize(v.ss.serialize())
     # May be able to look up non-anonymous dtypes by name if their names are too long
     named_long_dtype = np.dtype([("x", np.bool_), ("y" * 1000, np.float64)], align=False)
-    if suitesparse:
-        with pytest.warns(UserWarning, match="too large"):
-            named_long_udt = dtypes.register_new("LongUDT", named_long_dtype)
-    else:
-        named_long_udt = dtypes.register_new("LongUDT", named_long_dtype)
+    named_long_udt = dtypes.register_new("LongUDT", named_long_dtype)
     v = Vector(named_long_udt, size=3)
     v[0] = 0
     v[1] = (1, 5.6)
@@ -2252,7 +2942,7 @@ def test_ss_iteration(v):
     # This is what I would expect
     assert sorted(indices) == sorted(v.ss.iterkeys())
     assert sorted(values) == sorted(v.ss.itervalues())
-    assert sorted(zip(indices, values)) == sorted(v.ss.iteritems())
+    assert sorted(zip(indices, values, strict=True)) == sorted(v.ss.iteritems())
 
     N = indices.size
     v = Vector.ss.import_bitmap(**v.ss.export("bitmap"))
@@ -2440,7 +3130,7 @@ def test_get(v):
     assert v.get(0, "mittens") == "mittens"
     assert v.get(1) == 1
     assert v.get(1, "mittens") == 1
-    assert type(compute(v.get(1))) is int
+    assert isinstance(compute(v.get(1)), int)
     with pytest.raises(ValueError, match="Bad index in Vector.get"):
         # Not yet supported
         v.get([0, 1])
@@ -2610,6 +3300,18 @@ def test_ss_sort(v):
     w, p = v.ss.sort(monoid.lxor)  # Weird, but user-defined monoids may not commute, so okay
 
 
+def test_subarray_dtypes_iso():
+    # An iso array UDT exports its one value with a leading axis of length 1, which
+    # to_dense and to_coo broadcast
+    v = Vector("INT64[4]", size=3)
+    v[:] = [0, 1, 2, 3]
+    if suitesparse:
+        assert v.ss.is_iso
+    expected = np.broadcast_to([0, 1, 2, 3], (3, 4))
+    np.testing.assert_array_equal(v.to_dense(), expected)
+    np.testing.assert_array_equal(v.to_coo()[1], expected)
+
+
 @pytest.mark.skipif("not supports_udfs")
 def test_subarray_dtypes():
     a = np.arange(3 * 4, dtype=np.int64).reshape(3, 4)
@@ -2657,3 +3359,98 @@ def test_subarray_dtypes():
         assert full1.isequal(full2, check_dtype=True)
         full2 = Vector.ss.import_bitmap(values=a, bitmap=[True, True, True])
         assert full1.isequal(full2, check_dtype=True)
+
+
+def test_constructor_rejects_arraylike_first_arg():
+    # The first positional argument is the dtype, so data passed there raises a
+    # TypeError that points to the from_* constructors, not "Unknown dtype".
+    with pytest.raises(TypeError, match="Vector.*dtype.*from_coo.*from_dense"):
+        Vector([1, 2, 3])
+    with pytest.raises(TypeError, match="Vector.*expects a dtype"):
+        Vector((1, 2, 3))
+    with pytest.raises(TypeError, match="Vector.*expects a dtype"):
+        Vector(np.array([1, 2, 3]))
+    # A dtype first works, including a list or tuple dtype spec
+    assert Vector(int, size=3).dtype == dtypes.INT64
+    assert Vector("INT64", size=3).dtype == dtypes.INT64
+    assert Vector(np.dtype("int64"), size=3).dtype == dtypes.INT64
+    assert Vector([("x", "i8"), ("y", "f8")], size=3).dtype._is_udt
+    # A bad dtype that is not array-like raises ValueError
+    with pytest.raises(ValueError, match="Unknown dtype"):
+        Vector("not_a_dtype", size=3)
+    # A malformed structured dtype spec gets the hint, and the lookup's reason stays
+    # attached as the cause
+    with pytest.raises(TypeError, match="If you meant to pass values") as excinfo:
+        Vector([("a", "zzz")], 3)
+    assert excinfo.value.__cause__ is not None
+
+
+def test_property_attribute_error_keeps_its_message():
+    # A property that raises AttributeError sends Python to BaseType.__getattr__,
+    # which must not replace the property's own message with its generic one.
+    with pytest.raises(AttributeError, match="only has `__index__` for integral dtypes"):
+        Scalar.from_value(1.5).__index__
+    if not suitesparse:
+        with pytest.raises(AttributeError, match='only available with "suitesparse" backend'):
+            Vector(int, 2).ss
+
+
+# Without SuiteSparse, building a UDT uses dup_op=binary.any, which needs Numba.
+@pytest.mark.skipif("not suitesparse and not supports_udfs")
+def test_subarray_dtype_values_shape():
+    # Each of these has one entry per index but not two numbers per entry. Regression:
+    # building from too few numbers read past the end of the array. (The dtype's name is
+    # whichever another test gave this anonymous dtype.)
+    match = r"values must have shape \(2, 2\) for dtype \S+, not \(2,"
+    for values in [np.ones(2), [1.0, 2.0], np.ones((2, 1)), np.arange(6.0).reshape(2, 3)]:
+        with pytest.raises(ValueError, match=match):
+            Vector.from_coo([0, 1], values, "FP64[2]")
+        v = Vector("FP64[2]", 3)
+        with pytest.raises(ValueError, match=match):
+            v.build([0, 1], values)
+    with pytest.raises(ValueError, match=r"shape \(3, 2\) for dtype \S+, not \(3, 1\)"):
+        Vector.from_dense(np.ones((3, 1)), dtype="FP64[2]")
+    v = Vector("FP64[2]", 3)
+    with pytest.raises(ValueError, match="shape mismatch"):
+        v[[0, 1]] = np.ones((2, 1))
+    with pytest.raises(ValueError, match=r"shape \(2,\) for dtype FP64, not \(2, 0\)"):
+        Vector.from_coo([0, 1], np.ones((2, 0)), "FP64")
+    # A record is one element, so a float fills each field, and a 2d array is too many
+    rec = dtypes.register_anonymous(np.dtype([("vs_x", np.float64), ("vs_y", np.int32)]))
+    v = Vector.from_coo([0, 1], np.ones(2), rec)
+    assert v.to_coo()[1].tolist() == [(1.0, 1), (1.0, 1)]
+    with pytest.raises(ValueError, match=r"shape \(2,\) for dtype"):
+        Vector.from_coo([0, 1], np.arange(4.0).reshape(2, 2), rec)
+    # A scalar fills whole elements
+    v = Vector.from_coo([0, 1, 2], 1.5, "FP64[2]")
+    assert v.to_coo()[1].tolist() == [[1.5, 1.5]] * 3
+    # The lengths compared are numbers of elements, not of numbers (which would be 2 != 6)
+    with pytest.raises(ValueError, match="lengths must match: 2 != 3$"):
+        Vector.from_coo([0, 1], np.ones((3, 2)), "FP64[2]")
+
+
+@pytest.mark.skipif("not suitesparse")
+def test_ss_import_values_size():
+    # GraphBLAS before 10.5.2 compares the byte size of imported values with the number
+    # of entries, not the bytes they need, so it would read past the end of each of these
+    with pytest.raises(ValueError, match="have 4 or more elements of dtype FP64, not 2"):
+        Vector.ss.import_sparse(size=5, indices=[0, 1, 2, 3], values=np.ones(2), nvals=4)
+    with pytest.raises(ValueError, match="have 5 or more elements of dtype FP64, not 3"):
+        Vector.ss.import_full(values=np.ones(3), size=5)
+    v = Vector(float, 5)
+    with pytest.raises(ValueError, match="have 5 or more elements of dtype FP64, not 3"):
+        v.ss.pack_full(values=np.ones(3))
+    # The dtype's name is whichever another test gave this anonymous dtype
+    with pytest.raises(ValueError, match=r"have 2 or more elements of dtype \S+, not 1"):
+        Vector.ss.import_sparse(size=3, indices=[0, 1], values=np.ones(2), dtype="FP64[2]")
+    with pytest.raises(ValueError, match=r"have 3 or more elements of dtype \S+, not 1"):
+        Vector.ss.import_bitmap(bitmap=[True, True, True], values=np.ones(3), dtype="FP64[2]")
+    # One element is enough for iso
+    v = Vector.ss.import_full(values=[4.0], size=5, is_iso=True)
+    assert v.ss.is_iso
+    assert v.to_coo()[1].tolist() == [4.0] * 5
+    v = Vector.ss.import_sparse(
+        size=3, indices=[0, 1], values=[2.0, 3.0], dtype="FP64[2]", is_iso=True
+    )
+    assert v.ss.is_iso
+    assert v.to_coo()[1].tolist() == [[2.0, 3.0]] * 2

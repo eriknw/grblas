@@ -2,13 +2,14 @@ from contextvars import ContextVar
 
 from .. import backend, config
 from .. import replace as replace_singleton
-from ..dtypes import BOOL
 from ..exceptions import check_status
 from . import NULL
 from .descriptor import lookup as descriptor_lookup
 from .expr import AmbiguousAssignOrExtract, Updater
-from .mask import Mask
+from .literals import _literal_store_dtype
+from .mask import Mask, _check_mask
 from .operator import UNKNOWN_OPCLASS, binary_from_string, find_opclass, get_typed_op
+from .udt import _fused_store_expr, _scalar_accum_operand, _store_cast_op
 from .utils import _Pointer, libget, output_type
 
 _recorder = ContextVar("recorder")
@@ -18,6 +19,11 @@ _prev_recorder = None
 def record_raw(text):
     if (rec := _recorder.get(_prev_recorder)) is not None:
         rec.record_raw(text)
+
+
+def _is_recording():
+    """Whether a Recorder is active; fast paths that bypass ``call`` must check this."""
+    return _recorder.get(_prev_recorder) is not None
 
 
 def call(cfunc_name, args):
@@ -166,21 +172,14 @@ AmbiguousAssignOrExtract._expect_op = _expect_op
 AmbiguousAssignOrExtract._expect_type = _expect_type
 
 
-def _check_mask(mask, output=None):
-    if not isinstance(mask, Mask):
-        # Convert bool objects to value masks
-        if output_type(mask).__name__ in {"Vector", "Matrix"}:
-            if mask.dtype != BOOL:
-                raise TypeError(
-                    f"Mask must be boolean objects (got {mask.dtype}) "
-                    "or indicate values (M.V) or structure (M.S)"
-                )
-            mask = mask.V  # auto-compute (will raise if disabled)
-        else:
-            raise TypeError(f"Invalid mask: {type(mask)}")
-    if output is not None and output.ndim == 1 and mask.parent.ndim != 1:
-        raise TypeError(f"Mask object must be type Vector; got {type(mask.parent)}")
-    return mask
+# Hints for common attribute mistakes on Vector, Matrix and Scalar; see BaseType.__getattr__.
+_INSTANCE_ATTR_HINTS = {
+    "new": (
+        "`.new()` resolves an expression (e.g. `A.mxm(B).new()`); a concrete "
+        "object has no `.new()`. Use `.dup()` to copy this object."
+    ),
+    "transpose": "transpose is the `.T` property, e.g. `A.T` (not a method call).",
+}
 
 
 class BaseType:
@@ -188,6 +187,24 @@ class BaseType:
     __slots__ = "gb_obj", "dtype", "name", "__weakref__"
     # Flag for operations which depend on scalar vs vector/matrix
     _is_scalar = False
+    # numpy's operators return NotImplemented for an operand of higher priority than theirs
+    # (ndarray's is 0, np.matrix's 10). So with a numpy scalar or array on the left, Python
+    # calls our reflected method: `np.int16(2) - s` is an expression, as `s - np.int16(2)` is,
+    # not numpy's result from `s.__array__()`. Ufuncs such as `np.sin(s)` still use
+    # __array__. Expressions, TransposedMatrix and the index expressions set it too.
+    __array_priority__ = 1000
+
+    def __getattr__(self, name):
+        # Python calls this only after normal lookup fails (slots and methods resolve
+        # first), so it is free on the hot path. Lookup fails both for a missing name and
+        # for a property that raises AttributeError, such as ``v.ss`` on the vanilla
+        # backend or ``__index__`` on a float Scalar. Add hints for common mistakes,
+        # and otherwise look the name up again, so a property raises its own message.
+        if (hint := _INSTANCE_ATTR_HINTS.get(name)) is not None:
+            raise AttributeError(
+                f"{type(self).__name__!r} object has no attribute {name!r}; {hint}"
+            )
+        return object.__getattribute__(self, name)
 
     def __call__(
         self,
@@ -263,23 +280,43 @@ class BaseType:
         )
 
     def __or__(self, other):
-        from .infix import _ewise_infix_expr
+        from .infix import _ewise_infix_expr, _ewise_mult_expr_types
 
+        if isinstance(other, _ewise_mult_expr_types):
+            raise TypeError(
+                "Cannot mix `|` (ewise_add) with `&` (ewise_mult) expressions due to Python"
+                " operator precedence. Use explicit method calls instead."
+            )
         return _ewise_infix_expr(self, other, method="ewise_add", within="__or__")
 
     def __ror__(self, other):
-        from .infix import _ewise_infix_expr
+        from .infix import _ewise_infix_expr, _ewise_mult_expr_types
 
+        if isinstance(other, _ewise_mult_expr_types):
+            raise TypeError(
+                "Cannot mix `|` (ewise_add) with `&` (ewise_mult) expressions due to Python"
+                " operator precedence. Use explicit method calls instead."
+            )
         return _ewise_infix_expr(other, self, method="ewise_add", within="__ror__")
 
     def __and__(self, other):
-        from .infix import _ewise_infix_expr
+        from .infix import _ewise_add_expr_types, _ewise_infix_expr
 
+        if isinstance(other, _ewise_add_expr_types):
+            raise TypeError(
+                "Cannot mix `&` (ewise_mult) with `|` (ewise_add) expressions due to Python"
+                " operator precedence. Use explicit method calls instead."
+            )
         return _ewise_infix_expr(self, other, method="ewise_mult", within="__and__")
 
     def __rand__(self, other):
-        from .infix import _ewise_infix_expr
+        from .infix import _ewise_add_expr_types, _ewise_infix_expr
 
+        if isinstance(other, _ewise_add_expr_types):
+            raise TypeError(
+                "Cannot mix `&` (ewise_mult) with `|` (ewise_add) expressions due to Python"
+                " operator precedence. Use explicit method calls instead."
+            )
         return _ewise_infix_expr(other, self, method="ewise_mult", within="__rand__")
 
     def __matmul__(self, other):
@@ -321,6 +358,7 @@ class BaseType:
                 if expr._is_scalar and self._is_scalar:
                     # Extract element (s << v[1])
                     if accum is not None:
+                        expr = _scalar_accum_operand(self, expr)
                         self(**opts) << self.ewise_add(expr, accum)
                         return
                     expr.parent._extract_element(
@@ -342,6 +380,10 @@ class BaseType:
                 expr = expr._extract_delayed()
             elif type(expr) is type(self):
                 # Simple assignment (w << v)
+                if (cast_op := _store_cast_op(expr.dtype, self.dtype, is_value=True)) is not None:
+                    expr = expr.apply(cast_op)
+                    self._update(expr, mask, accum, replace, input_mask, opts=opts)
+                    return
                 if self._is_scalar:
                     if accum is not None:
                         self(**opts) << self.ewise_add(expr, accum)
@@ -366,6 +408,7 @@ class BaseType:
                     # s << (v @ v)
                     expr = expr._to_expr()
                 elif accum is not None:
+                    expr = _scalar_accum_operand(self, expr)
                     self(**opts) << self.ewise_add(expr, accum)
                     return
                 else:
@@ -379,16 +422,22 @@ class BaseType:
                 from .matrix import Matrix, MatrixExpression, TransposedMatrix
 
                 if type(expr) is TransposedMatrix and type(self) is Matrix:
-                    # Transpose (C << A.T)
-                    expr = MatrixExpression(
-                        "transpose",
-                        "GrB_transpose",
-                        [expr],
-                        expr_repr="{0}",
-                        dtype=expr.dtype,
-                        nrows=expr._nrows,
-                        ncols=expr._ncols,
-                    )
+                    if (
+                        cast_op := _store_cast_op(expr.dtype, self.dtype, is_value=True)
+                    ) is not None:
+                        # C << A.T of another UDT type: the cast reads A transposed.
+                        expr = expr.apply(cast_op)
+                    else:
+                        # Transpose (C << A.T)
+                        expr = MatrixExpression(
+                            "transpose",
+                            "GrB_transpose",
+                            [expr],
+                            expr_repr="{0}",
+                            dtype=expr.dtype,
+                            nrows=expr._nrows,
+                            ncols=expr._ncols,
+                        )
                 elif isinstance(expr, InfixExprBase):
                     # w << (v & v)
                     expr = expr._to_expr()
@@ -398,7 +447,7 @@ class BaseType:
                     if type(expr) is Scalar:
                         scalar = expr
                     else:
-                        dtype = self.dtype if self.dtype._is_udt else None
+                        dtype = _literal_store_dtype(self.dtype, expr)
                         try:
                             scalar = Scalar.from_value(expr, dtype, is_cscalar=None, name="")
                         except TypeError:
@@ -426,6 +475,21 @@ class BaseType:
 
         if input_mask is not None:
             raise TypeError("`input_mask` argument may only be used for extract")
+        # Cast a result of another type for the store, with an accumulator too, which
+        # is typed on this object's dtype. This comes before the Aggregator branch,
+        # which gives GraphBLAS the output as it is, so that agg.first on another UDT
+        # does not read its bytes as this object's type.
+        if (cast_op := _store_cast_op(expr.dtype, self.dtype)) is not None:
+            if self._is_scalar:
+                # One element: compute it in its own type, then cast it as it is
+                # stored, so the accumulator applies to the cast value.
+                result = expr.new(name="s_result", **opts)
+                self._update(result.apply(cast_op), mask, accum, replace, opts=opts)
+                return
+            if expr.cfunc_name is not None:
+                # A recipe (cfunc_name None) stores through ``<<`` itself, and
+                # each of its stores is checked there.
+                expr = _fused_store_expr(expr, self.dtype)
         if expr.op is not None and expr.op.opclass == "Aggregator":
             updater = self(mask=mask, accum=accum, replace=replace, **opts)
             expr.op._new(updater, expr)
@@ -440,7 +504,11 @@ class BaseType:
             complement = False
             structure = False
         else:
-            mask = _check_mask(mask, self)
+            # Assignment (`method_name == "__setitem__"`) may target a Matrix
+            # row/column with a Vector mask, so only enforce the strict
+            # mask-kind match for full-tensor operations.
+            strict_kind = expr.method_name != "__setitem__"
+            mask = _check_mask(mask, self, strict_kind=strict_kind)
             complement = mask.complement
             structure = mask.structure
 
@@ -505,7 +573,7 @@ class BaseType:
     _expect_op = _expect_op
 
     # Don't let non-scalars be coerced to numpy arrays
-    def __array__(self, dtype=None):
+    def __array__(self, dtype=None, *, copy=None):
         raise TypeError(
             f"{type(self).__name__} can't be directly converted to a numpy array; "
             f"perhaps use `{self.name}.to_coo()` method instead."
@@ -523,10 +591,12 @@ class BaseExpression:
         "expr_repr",
         "dtype",
         "_value",
+        "_right_literal",
         "__weakref__",
     )
     output_type = None
     _is_scalar = False
+    __array_priority__ = BaseType.__array_priority__  # numpy's operators defer to ours
 
     def __init__(
         self,
@@ -558,6 +628,10 @@ class BaseExpression:
             self.dtype = op.return_type
         else:
             self.dtype = dtype
+        # The literal right operand of a comparison, as the caller gave it, before it
+        # was typed to match the values. select._resolve_expr bounds indices with it,
+        # since the typed value can differ (see select._index_bound).
+        self._right_literal = None
         self._value = None
 
     def new(self, dtype=None, *, mask=None, name=None, **opts):
@@ -591,7 +665,9 @@ class BaseExpression:
         elif mask is None:
             output.update(self, **opts)
         else:
-            mask = _check_mask(mask, output)
+            # `.new()` always builds a full output matching this expression, so
+            # the mask kind must match the output dimensions.
+            mask = _check_mask(mask, output, strict_kind=True)
             output(mask=mask, **opts).update(self)
         return output
 

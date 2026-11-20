@@ -1,7 +1,7 @@
 import itertools
 import re
 
-from ... import _STANDARD_OPERATOR_NAMES, binary, monoid, op, semiring
+from ... import _STANDARD_OPERATOR_NAMES, backend, binary, monoid, op, semiring
 from ...dtypes import (
     BOOL,
     FP32,
@@ -18,7 +18,15 @@ from ...dtypes import (
 )
 from ...exceptions import check_status_carg
 from .. import _supports_udfs, ffi, lib
-from .base import _SS_OPERATORS, OpBase, ParameterizedUdf, TypedOpBase, _call_op, _hasop
+from .base import (
+    _SS_OPERATORS,
+    OpBase,
+    ParameterizedUdf,
+    TypedOpBase,
+    _BinaryopJitDelegate,
+    _call_op,
+    _hasop,
+)
 from .binary import BinaryOp, ParameterizedBinaryOp
 from .monoid import Monoid, ParameterizedMonoid
 
@@ -44,7 +52,7 @@ class TypedBuiltinSemiring(TypedOpBase):
     def binaryop(self):
         name = self.name.split("_", 1)[1]
         if name in _SS_OPERATORS:
-            binop = binary._deprecated[name]
+            binop = getattr(binary.ss, name)
         else:
             binop = getattr(binary, name)
         return binop[self.type]
@@ -53,7 +61,7 @@ class TypedBuiltinSemiring(TypedOpBase):
     def monoid(self):
         monoid_name, binary_name = self.name.split("_", 1)
         if binary_name in _SS_OPERATORS:
-            binop = binary._deprecated[binary_name]
+            binop = getattr(binary.ss, binary_name)
         else:
             binop = getattr(binary, binary_name)
         binop = binop[self.type]
@@ -81,9 +89,13 @@ class TypedBuiltinSemiring(TypedOpBase):
         return self.type if self._type2 is None else self._type2
 
 
-class TypedUserSemiring(TypedOpBase):
+class TypedUserSemiring(_BinaryopJitDelegate, TypedOpBase):
+    # ``jit_c_name`` and ``jit_c_source`` are the multiplier's; the monoid's are on
+    # ``semi.monoid``
     __slots__ = "monoid", "binaryop"
     opclass = "Semiring"
+    # Not ``_owns_gb_obj``, as for ``TypedUserMonoid``; ``GrB_Semiring_free`` does not
+    # read the monoid or BinaryOp either
 
     def __init__(self, parent, name, type_, return_type, gb_obj, monoid, binaryop, dtype2=None):
         super().__init__(parent, name, type_, return_type, gb_obj, f"{name}_{type_}", dtype2=dtype2)
@@ -160,7 +172,7 @@ class Semiring(OpBase):
     and the Monoid taking the place of the standard addition operator.
 
     Built-in and registered Semirings are located in the ``graphblas.semiring`` namespace
-    as well as in the ``graphblas.ops`` combined namespace.
+    as well as in the ``graphblas.op`` combined namespace.
     """
 
     __slots__ = "_monoid", "_binaryop"
@@ -207,8 +219,19 @@ class Semiring(OpBase):
     def _build(cls, name, monoid, binaryop, *, anonymous=False):
         if type(monoid) is not Monoid:
             raise TypeError(f"monoid must be a Monoid, not {type(monoid)}")
-        if type(binaryop) is not BinaryOp:
-            raise TypeError(f"binaryop must be a BinaryOp, not {type(binaryop)}")
+        # An IndexBinaryOp bound at a type (``ibo[dtype](theta)``) is one typed
+        # GrB_BinaryOp, which can be the multiplier of a semiring (GraphBLAS.h, at
+        # ``GrB_Semiring_new``), so it gets one typed Semiring. ``ibo(theta)`` is a
+        # BinaryOp and takes the path below.
+        from .indexbinary import _BoundIndexBinaryOp
+
+        if isinstance(binaryop, _BoundIndexBinaryOp):
+            return cls._build_from_bound_indexbinary(name, monoid, binaryop, anonymous=anonymous)
+        if not isinstance(binaryop, BinaryOp):
+            raise TypeError(
+                f"binaryop must be a BinaryOp or a bound IndexBinaryOp "
+                f"(``ibo[dtype](theta)``), not {type(binaryop)}"
+            )
         if name is None:
             name = f"{monoid.name}_{binaryop.name}".replace(".", "_")
         new_type_obj = cls(name, monoid, binaryop, anonymous=anonymous)
@@ -243,6 +266,43 @@ class Semiring(OpBase):
             new_type_obj._add(op)
         return new_type_obj
 
+    @classmethod
+    def _build_from_bound_indexbinary(cls, name, monoid, bound_binop, *, anonymous=False):
+        """Build a Semiring whose multiplier is an IndexBinaryOp bound at a type.
+
+        It works on the bound op's types only. The monoid must work with the bound op's
+        return type; a built-in monoid lifts to a UDT.
+        """
+        if name is None:
+            name = f"{monoid.name}_{bound_binop.parent.name}".replace(".", "_")
+        return_type = bound_binop.return_type
+        if return_type not in monoid:
+            raise TypeError(
+                f"Monoid {monoid.name!r} doesn't accept the bound IndexBinaryOp's "
+                f"return type {return_type!r}. The additive monoid and the "
+                f"multiplier must agree on the type the semiring reduces over."
+            )
+        typed_monoid = monoid[return_type]
+        new_semiring = ffi_new("GrB_Semiring*")
+        check_status_carg(
+            lib.GrB_Semiring_new(new_semiring, typed_monoid.gb_obj, bound_binop.gb_obj),
+            "Semiring",
+            new_semiring[0],
+        )
+        new_type_obj = cls(name, monoid, bound_binop, anonymous=anonymous)
+        typed_semiring = TypedUserSemiring(
+            new_type_obj,
+            name,
+            bound_binop.type,
+            typed_monoid.return_type,
+            new_semiring[0],
+            typed_monoid,
+            bound_binop,
+            dtype2=bound_binop._type2,
+        )
+        new_type_obj._add(typed_semiring)
+        return new_type_obj
+
     def _compile_udt(self, dtype, dtype2):
         if dtype2 is None:
             dtype2 = dtype
@@ -256,7 +316,7 @@ class Semiring(OpBase):
         status = lib.GrB_Semiring_new(new_semiring, monoid.gb_obj, binaryop.gb_obj)
         check_status_carg(status, "Semiring", new_semiring[0])
         op = TypedUserSemiring(
-            new_semiring,
+            self,
             self.name,
             dtype,
             ret_type,
@@ -265,7 +325,7 @@ class Semiring(OpBase):
             binaryop,
             dtype2=dtype2,
         )
-        self._udt_types[dtypes] = dtype
+        self._udt_types[dtypes] = ret_type
         self._udt_ops[dtypes] = op
         return op
 
@@ -279,14 +339,19 @@ class Semiring(OpBase):
         ----------
         monoid : Monoid or ParameterizedMonoid
             The monoid of the semiring (like "plus" in the default "plus_times" semiring).
-        binaryop : BinaryOp or ParameterizedBinaryOp
-            The binaryop of the semiring (like "times" in the default "plus_times" semiring).
+        binaryop : BinaryOp, ParameterizedBinaryOp, or bound IndexBinaryOp
+            The multiplier of the semiring (like "times" in the default
+            "plus_times" semiring). An IndexBinaryOp bound to theta,
+            ``ibo(theta)``, is a BinaryOp. One bound at a type,
+            ``ibo[dtype](theta)``, is accepted too, and gives a semiring that works
+            on that type only.
         name : str, optional
             The name of the operator. This *does not* show up as ``gb.semiring.{name}``.
 
         Returns
         -------
         Semiring or ParameterizedSemiring
+
         """
         if type(monoid) is ParameterizedMonoid or type(binaryop) is ParameterizedBinaryOp:
             return ParameterizedSemiring(name, monoid, binaryop, anonymous=True)
@@ -304,8 +369,11 @@ class Semiring(OpBase):
             such as ``gb.semiring.x.y.z`` for name ``"x.y.z"``.
         monoid : Monoid or ParameterizedMonoid
             The monoid of the semiring (like "plus" in the default "plus_times" semiring).
-        binaryop : BinaryOp or ParameterizedBinaryOp
-            The binaryop of the semiring (like "times" in the default "plus_times" semiring).
+        binaryop : BinaryOp, ParameterizedBinaryOp, or bound IndexBinaryOp
+            The multiplier of the semiring. An IndexBinaryOp bound to theta,
+            ``ibo(theta)``, is a BinaryOp. One bound at a type,
+            ``ibo[dtype](theta)``, is accepted too, and gives a semiring that works
+            on that type only.
         lazy : bool, default False
             If False (the default), then the function will be automatically
             compiled for builtin types (unless ``is_udt`` is True).
@@ -318,6 +386,7 @@ class Semiring(OpBase):
         >>> gb.core.operator.Semiring.register_new("max_max", gb.monoid.max, gb.binary.max)
         >>> dir(gb.semiring)
         [..., 'max_max', ...]
+
         """
         module, funcname = cls._remove_nesting(name)
         if lazy:
@@ -473,12 +542,15 @@ class Semiring(OpBase):
         ]:
             for left, right in itertools.product(lnames, rnames):
                 name = f"{left}_{right}"
-                if not _hasop(semiring, name):
-                    continue
-                if name in _SS_OPERATORS:
-                    cur_op = semiring._deprecated[name]
+                if name not in _SS_OPERATORS:
+                    module = semiring
+                elif backend == "suitesparse":
+                    module = semiring.ss
                 else:
-                    cur_op = getattr(semiring, name)
+                    continue
+                if not _hasop(module, name):
+                    continue
+                cur_op = getattr(module, name)
                 for input_types, target_type in types:
                     typed_op = cur_op._typed_ops[target_type]
                     output_type = cur_op.types[target_type]
@@ -537,7 +609,7 @@ class Semiring(OpBase):
         # Must be builtin
         name = self.name.split("_")[1]
         if name in _SS_OPERATORS:
-            return binary._deprecated[name]
+            return getattr(binary.ss, name)
         return getattr(binary, name)
 
     @property

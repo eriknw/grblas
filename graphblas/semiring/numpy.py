@@ -5,6 +5,7 @@ See list of numpy ufuncs supported by numpy here:
 https://numba.readthedocs.io/en/stable/reference/numpysupported.html#math-operations
 
 """
+
 import itertools as _itertools
 
 from .. import _STANDARD_OPERATOR_NAMES
@@ -151,11 +152,11 @@ def __getattr__(name):
 
     if name in _delayed:
         func, kwargs = _delayed.pop(name)
-        if type(kwargs["binaryop"]) is str:
+        if isinstance(kwargs["binaryop"], str):
             from ..binary import from_string
 
             kwargs["binaryop"] = from_string(kwargs["binaryop"])
-        if type(kwargs["monoid"]) is str:
+        if isinstance(kwargs["monoid"], str):
             from ..monoid import from_string
 
             kwargs["monoid"] = from_string(kwargs["monoid"])

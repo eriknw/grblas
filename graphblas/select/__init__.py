@@ -3,6 +3,9 @@
 # identical to IndexUnaryOp under the hood, except they must return
 # boolean and they default to `select` when called, rather than
 # `apply`).
+import math
+import numbers
+
 _delayed = {}
 _binary_to_select = {}
 
@@ -29,7 +32,9 @@ def __getattr__(key):
         ss = import_module(".ss", __name__)
         globals()["ss"] = ss
         return ss
-    raise AttributeError(f"module {__name__!r} has no attribute {key!r}")
+    from ..core.utils import _module_attr_error
+
+    raise _module_attr_error(__name__, key, __dir__())
 
 
 def _resolve_expr(expr, callname, opname):
@@ -42,21 +47,6 @@ def _resolve_expr(expr, callname, opname):
         )
     tensor = expr.args[0]
     thunk = expr.args[1]
-    method = f"{opname}{expr.op.name}"
-    if method not in globals():
-        # TODO: remove this once rowlt/rowge/collt/colge exist
-        # Convert thunk to Python int to avoid possible subtraction with uints
-        thunk = thunk.value
-        # Attempt to convert < into <= (rowlt is not part of official spec, but rowle is)
-        if expr.op.name == "lt":
-            method = f"{opname}le"
-            thunk -= 1
-        # Attempt to convert >= into > (rowge is not part of official spec, but rowgt is)
-        elif expr.op.name == "ge":
-            method = f"{opname}gt"
-            thunk -= 1
-        if method not in globals():  # pragma: no cover (sanity)
-            raise ValueError(f"Unknown or unregistered select method: {method}")
     if expr._is_scalar:
         # Handle ScalarExpressions that change their arguments to Vector
         if tensor._parent is not None:  # e.g., suitesparse
@@ -65,7 +55,59 @@ def _resolve_expr(expr, callname, opname):
         else:  # e.g., suitesparse-vanilla
             tensor = tensor[0].new()
             thunk = thunk[0].new()
+    name = expr.op.name
+    if opname != "value":
+        if name in {"lt", "ge"} and f"{opname}{name}" in globals():
+            # A user registered this op (``rowlt``, say): pass the caller's number unchanged
+            if expr._right_literal is not None:
+                thunk = expr._right_literal
+        else:
+            thunk, name = _index_bound(expr._right_literal, thunk, name)
+    method = f"{opname}{name}"
+    if method not in globals():  # pragma: no cover (sanity)
+        raise ValueError(f"Unknown or unregistered select method: {method}")
     return globals()[method](tensor, thunk)
+
+
+def _index_bound(literal, thunk, name):
+    """Return the thunk and op name that select the indices ``i`` for which ``i <name> bound``.
+
+    ``name`` is lt, le, gt or ge. The bound is the number the caller gave (``literal``),
+    or else the value of the thunk Scalar. The number is used because the comparison
+    typed its thunk to match the values, which is wrong for an index: with INT8 values,
+    300 becomes infinity, and with FP32 values, 2**24 + 1 rounds.
+
+    Only le and gt ops exist (rowle, rowgt, colle, colgt, indexle, indexgt), and indices
+    are whole numbers. So ``i < t`` becomes ``i <= ceil(t) - 1``, ``i >= t`` becomes
+    ``i > ceil(t) - 1``, and ``i <= t`` and ``i > t`` use ``floor(t)``. GraphBLAS would
+    truncate a float thunk toward zero instead, so ``i > -0.5`` would drop index 0. A
+    whole number beyond the INT64 range, which contains every index, is clamped to it.
+    NaN compares False with every index, so it selects none.
+
+    An empty Scalar is passed to the op unchanged, which raises EmptyObject. So is a
+    thunk that is not a Scalar (from ``A.apply(binary.le, left=3)``), which raises the
+    op's TypeError.
+    """
+    shift = name in {"lt", "ge"}
+    if shift:
+        name = "le" if name == "lt" else "gt"
+    # A Scalar expression (``w[0]``), a 0-d array or ``np.True_`` is not a
+    # ``numbers.Real``. For any of these, the thunk kept its own type, so its value is the
+    # bound.
+    if isinstance(literal, numbers.Real):
+        bound = literal
+    elif getattr(thunk, "_is_scalar", False):
+        bound = thunk.value
+    else:
+        return thunk, name
+    if not isinstance(bound, numbers.Real):
+        return thunk, name
+    if math.isnan(bound):
+        return (-1 if name == "le" else 2**63 - 1), name  # no index is <= -1 or > INT64_MAX
+    if math.isfinite(bound):
+        bound = math.ceil(bound) - 1 if shift else math.floor(bound)
+        bound = min(max(bound, -(2**63)), 2**63 - 1)
+    return bound, name
 
 
 def _match_expr(parent, expr):
@@ -80,7 +122,7 @@ def _match_expr(parent, expr):
         and len(args) == 2
         and op.parent in _binary_to_select
         and args[1]._is_scalar
-        and (args[0] is parent or getattr(args[0], "T", None) is parent)
+        and args[0] is parent
         and op.type in _binary_to_select[op.parent]
     ):
         selectop = _binary_to_select[op.parent][op.type]
@@ -88,9 +130,7 @@ def _match_expr(parent, expr):
 
 
 def value(expr):
-    """
-    An advanced select method which allows for easily expressing
-    value comparison logic.
+    """An advanced select method for easily expressing value comparison logic.
 
     Example usage:
     >>> gb.select.value(A > 0)
@@ -102,9 +142,7 @@ def value(expr):
 
 
 def row(expr):
-    """
-    An advanced select method which allows for easily expressing
-    Matrix row index comparison logic.
+    """An advanced select method for easily expressing Matrix row index comparison logic.
 
     Example usage:
     >>> gb.select.row(A <= 5)
@@ -116,9 +154,7 @@ def row(expr):
 
 
 def column(expr):
-    """
-    An advanced select method which allows for easily expressing
-    Matrix column index comparison logic.
+    """An advanced select method for easily expressing Matrix column index comparison logic.
 
     Example usage:
     >>> gb.select.column(A <= 5)
@@ -130,8 +166,7 @@ def column(expr):
 
 
 def index(expr):
-    """
-    An advanced select method which allows for easily expressing
+    """An advanced select method which allows for easily expressing
     Vector index comparison logic.
 
     Example usage:

@@ -1,3 +1,6 @@
+import functools
+import sys
+import types
 from io import BytesIO, StringIO
 
 import numpy as np
@@ -39,17 +42,6 @@ suitesparse = gb.backend == "suitesparse"
 
 
 @pytest.mark.skipif("not ss")
-def test_deprecated():
-    a = np.array([0.0, 2.0, 4.1])
-    with pytest.warns(DeprecationWarning):
-        v = gb.io.from_numpy(a)
-    assert v.isequal(gb.Vector.from_coo([1, 2], [2.0, 4.1]), check_dtype=True)
-    with pytest.warns(DeprecationWarning):
-        a2 = gb.io.to_numpy(v)
-    np.testing.assert_array_equal(a, a2)
-
-
-@pytest.mark.skipif("not ss")
 def test_vector_to_from_numpy():
     a = np.array([0.0, 2.0, 4.1])
     v = Vector.from_dense(a, 0)
@@ -59,23 +51,20 @@ def test_vector_to_from_numpy():
 
     csr = gb.io.to_scipy_sparse(v, "csr")
     assert csr.nnz == 2
-    # 2023-06-25: scipy 1.11.0 added `sparray` and changed e.g. `ss.isspmatrix_csr`
-    assert isinstance(csr, getattr(ss, "sparray", ss.spmatrix))
+    assert isinstance(csr, ss.sparray)
     assert csr.format == "csr"
     np.testing.assert_array_equal(csr.toarray(), np.array([[0.0, 2.0, 4.1]]))
 
     csc = gb.io.to_scipy_sparse(v, "csc")
     assert csc.nnz == 2
-    # 2023-06-25: scipy 1.11.0 added `sparray` and changed e.g. `ss.isspmatrix_csc`
-    assert isinstance(csc, getattr(ss, "sparray", ss.spmatrix))
+    assert isinstance(csc, ss.sparray)
     assert csc.format == "csc"
     np.testing.assert_array_equal(csc.toarray(), np.array([[0.0, 2.0, 4.1]]).T)
 
     # default to csr-like
     coo = gb.io.to_scipy_sparse(v, "coo")
     assert coo.shape == csr.shape
-    # 2023-06-25: scipy 1.11.0 added `sparray` and changed e.g. `ss.isspmatrix_coo`
-    assert isinstance(coo, getattr(ss, "sparray", ss.spmatrix))
+    assert isinstance(coo, ss.sparray)
     assert coo.format == "coo"
     assert coo.nnz == 2
     np.testing.assert_array_equal(coo.toarray(), np.array([[0.0, 2.0, 4.1]]))
@@ -105,8 +94,7 @@ def test_matrix_to_from_numpy():
 
     for format in ["csr", "csc", "coo"]:
         sparse = gb.io.to_scipy_sparse(M, format)
-        # 2023-06-25: scipy 1.11.0 added `sparray` and changed e.g. `ss.isspmatrix_csr`
-        assert isinstance(sparse, getattr(ss, "sparray", ss.spmatrix))
+        assert isinstance(sparse, ss.sparray)
         assert sparse.format == format
         assert sparse.nnz == 3
         np.testing.assert_array_equal(sparse.toarray(), a)
@@ -157,7 +145,7 @@ def test_matrix_to_from_networkx():
     M = gb.io.from_networkx(G, nodelist=range(7))
     if suitesparse:
         assert M.ss.is_iso
-    rows, cols = zip(*edges)
+    rows, cols = zip(*edges, strict=True)
     expected = gb.Matrix.from_coo(rows, cols, 1)
     assert expected.isequal(M)
     # Test empty
@@ -170,12 +158,66 @@ def test_matrix_to_from_networkx():
     assert M.shape == (1, 1)
 
 
+@pytest.mark.skipif("not nx")
+def test_to_networkx_keeps_rows_without_entries():
+    # Nodes 1 and 4 have no edges, and the entries name the others in the order
+    # 0, 3, 2: every row is still a node, in index order, so the round trip gives
+    # back the same matrix.
+    M = gb.Matrix.from_coo([2, 0, 3], [0, 3, 3], [5, 6, 7], nrows=5, ncols=5)
+    G = gb.io.to_networkx(M)
+    assert list(G) == [0, 1, 2, 3, 4]
+    # The dtype is given so the round trip does not depend on the one inferred
+    assert gb.io.from_networkx(G, dtype=M.dtype).isequal(M, check_dtype=True)
+    G = gb.io.to_networkx(M, edge_attribute=None)
+    assert list(G) == [0, 1, 2, 3, 4]
+    assert sorted(G.edges) == [(0, 3), (2, 0), (3, 3)]
+    assert len(gb.io.to_networkx(Matrix(int, 3, 3))) == 3
+
+
+@pytest.mark.skipif("not nx")
+def test_to_networkx_without_isolates():
+    # The nodes are the indices with entries, still in index order, so the round
+    # trip gives back the matrix without its empty rows and columns.
+    M = gb.Matrix.from_coo([2, 0, 3], [0, 3, 3], [5, 6, 7], nrows=5, ncols=5)
+    G = gb.io.to_networkx(M, create_isolates=False)
+    assert list(G) == [0, 2, 3]
+    expected = M[[0, 2, 3], [0, 2, 3]].new()
+    assert gb.io.from_networkx(G, dtype=M.dtype).isequal(expected, check_dtype=True)
+    G = gb.io.to_networkx(M, edge_attribute=None, create_isolates=False)
+    assert list(G) == [0, 2, 3]
+    assert sorted(G.edges) == [(0, 3), (2, 0), (3, 3)]
+    assert len(gb.io.to_networkx(Matrix(int, 3, 3), create_isolates=False)) == 0
+    # Too many rows to make each a node, as in a hypersparse matrix
+    n = 2**60
+    M = gb.Matrix.from_coo([5, n - 1], [n - 1, 5], [1, 2], nrows=n, ncols=n)
+    with pytest.raises(ValueError, match="create_isolates=False"):
+        gb.io.to_networkx(M)
+    G = gb.io.to_networkx(M, create_isolates=False)
+    assert list(G) == [5, n - 1]
+    assert dict(G.edges) == {(5, n - 1): {"weight": 1}, (n - 1, 5): {"weight": 2}}
+
+
+@pytest.mark.skipif("not nx")
+def test_to_networkx_limits(monkeypatch):
+    for create_isolates in [True, False]:
+        with pytest.raises(ValueError, match="square"):
+            gb.io.to_networkx(Matrix(int, 2, 3), create_isolates=create_isolates)
+    monkeypatch.setattr(gb.io._networkx, "_MAX_ISOLATES", 4)
+    assert len(gb.io.to_networkx(Matrix(int, 4, 4))) == 4
+    with pytest.raises(ValueError, match="create_isolates=False"):
+        gb.io.to_networkx(Matrix(int, 5, 5))
+    assert len(gb.io.to_networkx(Matrix(int, 5, 5), create_isolates=False)) == 0
+
+
 @pytest.mark.skipif("not ss")
 @pytest.mark.parametrize("engine", ["auto", "scipy", "fmm"])
 def test_mmread_mmwrite(engine):
     if engine == "fmm" and fmm is None:  # pragma: no cover (import)
         pytest.skip("needs fast_matrix_market")
     try:
+        # Importing this module evaluates ``pytest.mark.thread_unsafe``, which
+        # fails unless the marker is registered; see the ``markers`` entry in
+        # pyproject.toml.
         from scipy.io.tests import test_mmio
     except ImportError:
         # Test files are mysteriously missing from some conda-forge builds
@@ -279,14 +321,6 @@ def test_mmread_mmwrite(engine):
                 # fast_matrix_market v1.4.5 raises ValueError instead of OverflowError
                 M = gb.io.mmread(mm_in, engine)
         else:
-            if (
-                example == "_empty_lines_example"
-                and engine in {"fmm", "auto"}
-                and fmm is not None
-                and fmm.__version__ in {"1.4.5"}
-            ):
-                # `fast_matrix_market` __version__ v1.4.5 does not handle this, but v1.5.0 does
-                continue
             M = gb.io.mmread(mm_in, engine)
             if not M.isequal(expected):  # pragma: no cover (debug)
                 print(example)
@@ -316,6 +350,42 @@ def test_mmread_mmwrite(engine):
 
 
 @pytest.mark.skipif("not ss")
+def test_mmread_asks_scipy_for_a_sparse_array(monkeypatch):
+    """``mmread`` passes ``spmatrix=False`` to scipy unless the caller passes it.
+
+    scipy's default for ``spmatrix`` is changing, so graphblas sets it. This test
+    uses no scipy example files, which some conda-forge builds lack.
+    """
+    import inspect
+
+    import scipy.io as sio
+
+    if "spmatrix" not in inspect.signature(sio.mmread).parameters:  # pragma: no cover (old scipy)
+        pytest.skip("scipy too old to accept spmatrix=")
+
+    seen = []
+    real = sio.mmread
+
+    @functools.wraps(real)  # keep the signature the caller inspects
+    def spy(source, **kwargs):
+        seen.append(kwargs)
+        return real(source, **kwargs)
+
+    monkeypatch.setattr(sio, "mmread", spy)
+    mm = StringIO("%%MatrixMarket matrix coordinate real general\n2 2 2\n1 1 3.0\n2 2 4.0\n")
+    M = gb.io.mmread(mm)
+
+    assert seen == [{"spmatrix": False}]
+    assert M.isequal(Matrix.from_coo([0, 1], [0, 1], [3.0, 4.0]))
+
+    # An explicit value wins: the guard only fills in a default.
+    seen.clear()
+    mm.seek(0)
+    gb.io.mmread(mm, spmatrix=True)
+    assert seen == [{"spmatrix": True}]
+
+
+@pytest.mark.skipif("not ss")
 def test_from_scipy_sparse_duplicates():
     a = ss.coo_array(([1, 2, 3, 4], ([0, 1, 2, 2], [2, 1, 0, 0])))
     np.testing.assert_array_equal(a.toarray(), np.array([[0, 0, 1], [0, 2, 0], [7, 0, 0]]))
@@ -324,6 +394,32 @@ def test_from_scipy_sparse_duplicates():
     a2 = gb.io.from_scipy_sparse(a, dup_op=gb.binary.plus)
     expected = gb.Matrix.from_coo([0, 1, 2], [2, 1, 0], [1, 2, 7])
     assert a2.isequal(expected)
+
+
+@pytest.mark.skipif("not ss")
+@pytest.mark.parametrize("format", ["csr", "csc"])
+def test_from_scipy_sparse_compressed_duplicates(format):
+    # Outside canonical format, an index may repeat within a row (column). Regression:
+    # importing the arrays unchanged made an invalid Matrix (nvals 4, two entries at one
+    # position).
+    cls, shape = (ss.csr_array, (2, 3)) if format == "csr" else (ss.csc_array, (3, 2))
+    a = cls(([1, 2, 3, 4], [1, 1, 0, 2], [0, 3, 4]), shape=shape)
+    assert not a.has_canonical_format
+    with pytest.raises(ValueError, match="Duplicate indices found"):
+        gb.io.from_scipy_sparse(a)
+    A = gb.io.from_scipy_sparse(a, dup_op=gb.binary.plus)
+    assert A.nvals == 3
+    np.testing.assert_array_equal(A.to_dense(fill_value=0), a.toarray())
+    A = gb.io.from_scipy_sparse(a, dup_op=gb.binary.min)
+    expected = np.array([[3, 1, 0], [0, 0, 4]])
+    if format == "csc":
+        expected = expected.T
+    np.testing.assert_array_equal(A.to_dense(fill_value=0), expected)
+    # Unsorted but distinct indices need no dup_op
+    b = cls(([1, 2, 3], [2, 1, 0], [0, 3, 3]), shape=shape)
+    assert not b.has_canonical_format
+    B = gb.io.from_scipy_sparse(b)
+    np.testing.assert_array_equal(B.to_dense(fill_value=0), b.toarray())
 
 
 @pytest.mark.skipif("not ss")
@@ -340,7 +436,6 @@ def test_matrix_market_sparse_duplicates(engine):
     mm = StringIO(string)
     with pytest.raises(ValueError, match="Duplicate indices found"):
         gb.io.mmread(mm, engine)
-    # mm.seek(0)  # Doesn't work with `fast_matrix_market` 1.4.5
     mm = StringIO(string)
     a = gb.io.mmread(mm, engine, dup_op=gb.binary.plus)
     expected = gb.Matrix.from_coo([0, 1, 2], [2, 1, 0], [1, 2, 7])
@@ -357,6 +452,56 @@ def test_matrix_market_bad_engine():
     mm_out.seek(0)
     with pytest.raises(ValueError, match="Bad engine value"):
         gb.io.mmread(mm_out, engine="bad_engine")
+
+
+@pytest.mark.skipif("not ss")
+@pytest.mark.skipif("fmm is not None")
+def test_matrix_market_fmm_engine_unavailable():
+    # Naming the deprecated engine warns before anything else, so the caller hears
+    # about the deprecation even when the install that would satisfy it is missing.
+    A = gb.Matrix.from_coo([0, 0, 3, 5], [1, 4, 0, 2], [1, 0, 2, -1], nrows=7, ncols=6)
+    with (
+        pytest.warns(DeprecationWarning, match="fast_matrix_market is no longer maintained"),
+        pytest.raises(ImportError, match="required to write Matrix Market files"),
+    ):
+        gb.io.mmwrite(BytesIO(), A, engine="fmm")
+    with (
+        pytest.warns(DeprecationWarning, match="fast_matrix_market is no longer maintained"),
+        pytest.raises(ImportError, match="required to read Matrix Market files"),
+    ):
+        gb.io.mmread(BytesIO(), engine="fast_matrix_market")
+
+
+@pytest.mark.skipif("not ss")
+def test_matrix_market_fmm_deprecations(monkeypatch):
+    # CI does not install fast_matrix_market, so a stand-in checks that the engines
+    # that use it warn and call it. Its mmread returns what its mmwrite was given.
+    written = []
+    read = []
+
+    def mmwrite(target, a, **kwargs):
+        written.append(a)
+
+    def mmread(source, **kwargs):
+        read.append(source)
+        return written[-1]
+
+    fake = types.ModuleType("fast_matrix_market")
+    fake.mmread = mmread
+    fake.mmwrite = mmwrite
+    monkeypatch.setitem(sys.modules, "fast_matrix_market", fake)
+    A = gb.Matrix.from_coo([0, 0, 3, 5], [1, 4, 0, 2], [1, 0, 2, -1], nrows=7, ncols=6)
+    for engine, match in [
+        ("auto", 'engine="auto" will stop using it'),
+        ("fmm", '"fmm" and "fast_matrix_market" engines are deprecated'),
+        ("fast_matrix_market", '"fmm" and "fast_matrix_market" engines are deprecated'),
+    ]:
+        with pytest.warns(DeprecationWarning, match=match):
+            gb.io.mmwrite(BytesIO(), A, engine=engine)
+        with pytest.warns(DeprecationWarning, match=match):
+            B = gb.io.mmread(BytesIO(), engine=engine)
+        assert B.isequal(A, check_dtype=True)
+    assert len(written) == len(read) == 3
 
 
 @pytest.mark.skipif("not ss")
@@ -377,7 +522,6 @@ def test_scipy_sparse():
 
 
 @pytest.mark.skipif("not ak")
-@pytest.mark.xfail(np.__version__[:5] == "1.25.", reason="awkward bug with numpy 1.25")
 def test_awkward_roundtrip():
     # Vector
     v = gb.Vector.from_coo([1, 3, 5], [20, 21, -5], size=22)
@@ -399,20 +543,27 @@ def test_awkward_roundtrip():
 
 
 @pytest.mark.skipif("not ak")
-@pytest.mark.xfail(np.__version__[:5] == "1.25.", reason="awkward bug with numpy 1.25")
 def test_awkward_iso_roundtrip():
+    # Built iso with build_scalar, as from_coo with equal values is not iso on
+    # SuiteSparse 10.5 (see ``_iso_vector`` in test_ss_utils.py)
     # Vector
-    v = gb.Vector.from_coo([1, 3, 5], [20, 20, 20], size=22)
     if suitesparse:
+        v = gb.Vector(int, 22)
+        v.ss.build_scalar([1, 3, 5], 20)
         assert v.ss.is_iso
+    else:
+        v = gb.Vector.from_coo([1, 3, 5], [20, 20, 20], size=22)
     kv = gb.io.to_awkward(v)
     assert isinstance(kv, ak.Array)
     v2 = gb.io.from_awkward(kv)
     assert v2.isequal(v)
     # Matrix
-    m = gb.Matrix.from_coo([0, 0, 3, 5], [1, 4, 0, 2], [1, 1, 1, 1], nrows=7, ncols=6)
     if suitesparse:
+        m = gb.Matrix(int, 7, 6)
+        m.ss.build_scalar([0, 0, 3, 5], [1, 4, 0, 2], 1)
         assert m.ss.is_iso
+    else:
+        m = gb.Matrix.from_coo([0, 0, 3, 5], [1, 4, 0, 2], [1, 1, 1, 1], nrows=7, ncols=6)
     for format in ["csr", "csc", "hypercsr", "hypercsc"]:
         km = gb.io.to_awkward(m, format=format)
         assert isinstance(km, ak.Array)
@@ -492,3 +643,40 @@ def test_matrix_to_from_pydata_sparse():
         gb.io.to_pydata_sparse(w, format="badformat")
     with pytest.raises(TypeError, match="sparse.pydata"):
         gb.io.from_pydata_sparse(w)
+
+
+@pytest.mark.skipif("not sparse")
+@pytest.mark.slow
+@pytest.mark.parametrize("axis", [0, 1])
+@pytest.mark.parametrize("dtype", ["int64", "float64", "bool"])
+def test_from_pydata_sparse_gcxs_duplicates(axis, dtype):
+    # pydata checks neither the order nor the distinctness of the indices in a GCXS row
+    # (column), and todense sums a repeat. Regression: importing the arrays unchanged made
+    # an invalid Matrix (nvals 4, two entries at one position).
+    data = np.array([1, 2, 3, 4], dtype=dtype)
+    indptr = np.array([0, 3, 4])
+    shape = (2, 3) if axis == 0 else (3, 2)
+    s = sparse.GCXS((data, np.array([1, 1, 0, 2]), indptr), shape=shape, compressed_axes=[axis])
+    A = gb.io.from_pydata_sparse(s)
+    assert A.nvals == 3
+    assert A.dtype == dtype
+    np.testing.assert_array_equal(A.to_dense(fill_value=0), s.todense())
+    A = gb.io.from_pydata_sparse(s, dup_op=gb.binary.min)
+    expected = np.array([[3, 1, 0], [0, 0, 4]], dtype=dtype)
+    if axis == 1:
+        expected = expected.T
+    np.testing.assert_array_equal(A.to_dense(fill_value=0), expected)
+    # Unsorted but distinct indices need no combining
+    s = sparse.GCXS((data, np.array([2, 1, 0, 2]), indptr), shape=shape, compressed_axes=[axis])
+    A = gb.io.from_pydata_sparse(s)
+    assert A.nvals == 4
+    np.testing.assert_array_equal(A.to_dense(fill_value=0), s.todense())
+    # The default sum needs no binary op for the dtype (complex is a UDT on vanilla),
+    # and it leaves the array alone
+    cdata = data + 1j
+    s = sparse.GCXS((cdata, np.array([1, 1, 0, 2]), indptr), shape=shape, compressed_axes=[axis])
+    indices = s.indices.copy()
+    A = gb.io.from_pydata_sparse(s)
+    assert A.nvals == 3
+    np.testing.assert_array_equal(A.to_dense(fill_value=0), s.todense())
+    np.testing.assert_array_equal(s.indices, indices)

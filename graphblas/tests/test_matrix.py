@@ -1,7 +1,9 @@
 import inspect
 import itertools
+import math
 import pickle
 import sys
+import tracemalloc
 import types
 import weakref
 
@@ -21,10 +23,11 @@ from graphblas.exceptions import (
     InvalidObject,
     InvalidValue,
     NotImplementedException,
+    NullPointer,
     OutputNotEmpty,
 )
 
-from .conftest import autocompute, compute, pypy, shouldhave
+from .conftest import autocompute, compute, op_items, pypy, shouldhave
 
 from graphblas import Matrix, Scalar, Vector  # isort:skip (for dask-graphblas)
 
@@ -143,7 +146,7 @@ def test_from_coo():
     assert C4.isequal(C5, check_dtype=True)
 
     with pytest.raises(
-            ValueError, match="`rows` and `columns` and `values` lengths must match: 1, 2, 1"
+        ValueError, match="`rows` and `columns` and `values` lengths must match: 1, 2, 1"
     ):
         Matrix.from_coo([0], [1, 2], [0])
 
@@ -175,6 +178,40 @@ def test_from_coo_scalar():
     if suitesparse:
         with pytest.raises(ValueError, match="not iso"):
             C.ss.iso_value
+
+
+@pytest.mark.skipif("not suitesparse")
+def test_ss_iso_value_of_an_empty_iso_matrix():
+    # SuiteSparse marks a Matrix built from no tuples iso, and may mark other empty
+    # results iso too. There is no value, so iso_value is an empty Scalar. A new empty
+    # Matrix is not iso, and whether D is depends on the SuiteSparse version.
+    # Regression: iso_value leaked StopIteration (RuntimeError inside a generator).
+    C = Matrix.from_coo([], [], 7, nrows=3, ncols=2)
+    D = Matrix.from_coo([0], [1], [1.0], nrows=3, ncols=2).select("==", 2).new()
+    E = Matrix(int, 3, 2)
+    assert C.ss.is_iso
+    assert not E.ss.is_iso
+    for M in [C, D, E]:
+        if M.ss.is_iso:
+            value = M.ss.iso_value
+            assert isinstance(value, Scalar)
+            assert value.dtype == M.dtype
+            assert value.is_empty
+        else:
+            with pytest.raises(ValueError, match="not iso"):
+                M.ss.iso_value
+
+
+@pytest.mark.skipif("not suitesparse")
+@pytest.mark.parametrize("method", ["export", "unpack"])
+@pytest.mark.parametrize("fmt", ["fullr", "fullc"])
+def test_ss_export_full_of_a_matrix_that_is_not_full(method, fmt):
+    # SuiteSparse refuses with GrB_INVALID_VALUE and sets no message, so the error
+    # names the missing entries itself. Regression: the message was blank.
+    A = Matrix.from_coo([0], [1], [2.0], nrows=2, ncols=2)
+    with pytest.raises(InvalidValue, match="1 of 4 entries is not full"):
+        getattr(A.ss, method)(fmt)
+    assert A.isequal(Matrix.from_coo([0], [1], [2.0], nrows=2, ncols=2))
 
 
 def test_from_coo_default_values():
@@ -215,6 +252,58 @@ def test_ncols(A):
 
 def test_nvals(A):
     assert A.nvals == 12
+
+
+@pytest.mark.skipif("not suitesparse")
+def test_nvals_and_shape_raise_the_graphblas_error():
+    # export(give_ownership=True) leaves no GraphBLAS object, so these calls fail with
+    # the error that checking the object itself gives (``_nvals``). A.T reports against
+    # A, since there is no error function for a TransposedMatrix. Regression: the error
+    # was an EmptyObject about an internal C scalar.
+    A = Matrix.from_coo([0], [1], [1.5], nrows=2, ncols=3)
+    v = Vector.from_coo([0], [1.5], size=3)
+    A.ss.export(give_ownership=True)
+    v.ss.export(give_ownership=True)
+    matrix_names = ["nrows", "ncols", "nvals"]
+    for obj, ref, names in [
+        (A, A, matrix_names),
+        (A.T, A, matrix_names),
+        (v, v, ["size", "nvals"]),
+    ]:
+        with pytest.raises(NullPointer) as expected:
+            ref._nvals
+        for name in names:
+            with pytest.raises(NullPointer) as got:
+                getattr(obj, name)
+            assert str(got.value) == str(expected.value), name
+
+
+@pytest.mark.skipif("not suitesparse")
+def test_ss_export_failing_after_graphblas_frees_the_object(monkeypatch):
+    # GraphBLAS frees the object as it hands its arrays over, so an error after that
+    # (here in claiming the values) must leave the Python object with a NULL handle.
+    # Regression: a later call read freed memory, and collection freed the object again.
+    import gc
+
+    import graphblas.core.ss.matrix as ss_matrix
+    import graphblas.core.ss.vector as ss_vector
+
+    def fail(*args):
+        raise RuntimeError("claim failed")
+
+    monkeypatch.setattr(ss_matrix, "claim_buffer_2d", fail)
+    monkeypatch.setattr(ss_vector, "claim_buffer", fail)
+    A = Matrix.from_dense([[1.5, 2.5], [3.5, 4.5]])
+    v = Vector.from_dense([1.5, 2.5])
+    for obj, format, nvals in [(A, "fullr", 4), (v, "full", 2)]:
+        with pytest.raises(RuntimeError, match="claim failed"):
+            obj.ss.export(format)  # exports a copy
+        gc.collect()  # frees the copy
+        assert obj.nvals == nvals
+        with pytest.raises(RuntimeError, match="claim failed"):
+            obj.ss.export(format, give_ownership=True)
+        with pytest.raises(NullPointer):
+            obj._nvals
 
 
 def test_build(A):
@@ -284,6 +373,32 @@ def test_extract_element(A):
     s = A[1, 6].new(dtype=float)
     assert s.value == 4.0
     assert s.dtype == "FP64"
+    # Extracting a missing element empties a Scalar that has a value.  Each B[i, j] below
+    # is missing and B[j, i] is not, so mixing up the transpose would fill `s` instead.
+    for is_cscalar in [True, False]:
+        for B, (i, j) in [(A, (1, 0)), (A.T, (0, 1))]:
+            s = Scalar.from_value(5, is_cscalar=is_cscalar)
+            s << B[i, j]
+            assert s.is_empty
+
+
+@pytest.mark.skipif("not suitesparse")
+def test_extract_element_raises_the_graphblas_error():
+    # export(give_ownership=True) leaves no GraphBLAS object, so the extract fails with
+    # the same error into a C scalar as into a GrB_Scalar, for A.T too, which has no
+    # error function of its own. Regression: into a C scalar, the error was an
+    # EmptyObject about the output.
+    A = Matrix.from_coo([0], [1], [1.5], nrows=2, ncols=3)
+    v = Vector.from_coo([0], [1.5], size=3)
+    A.ss.export(give_ownership=True)
+    v.ss.export(give_ownership=True)
+    for expr in [A[0, 1], A.T[1, 0], v[0]]:
+        texts = []
+        for is_cscalar in [False, True]:
+            with pytest.raises(NullPointer) as exc_info:
+                expr.new(is_cscalar=is_cscalar)
+            texts.append(str(exc_info.value))
+        assert texts[0] == texts[1], (expr, texts)
 
 
 def test_set_element(A):
@@ -521,27 +636,27 @@ def test_extract_input_mask():
     with pytest.raises(ValueError, match="Shape of `input_mask` does not match shape of input"):
         m(input_mask=MT.S) << A[0, [0, 1]]
     with pytest.raises(
-            ValueError, match="Size of `input_mask` Vector does not match ncols of Matrix"
+        ValueError, match="Size of `input_mask` Vector does not match ncols of Matrix"
     ):
         A[0, [0]].new(input_mask=expected.S)
     with pytest.raises(
-            ValueError, match="Size of `input_mask` Vector does not match ncols of Matrix"
+        ValueError, match="Size of `input_mask` Vector does not match ncols of Matrix"
     ):
         m(input_mask=expected.S) << A[0, [0]]
     with pytest.raises(
-            ValueError, match="Size of `input_mask` Vector does not match nrows of Matrix"
+        ValueError, match="Size of `input_mask` Vector does not match nrows of Matrix"
     ):
         A[[0], 0].new(input_mask=m.S)
     with pytest.raises(
-            ValueError, match="Size of `input_mask` Vector does not match nrows of Matrix"
+        ValueError, match="Size of `input_mask` Vector does not match nrows of Matrix"
     ):
         m(input_mask=m.S) << A[[0], 0]
     with pytest.raises(
-            TypeError, match="Got Vector `input_mask` when extracting a submatrix from a Matrix"
+        TypeError, match="Got Vector `input_mask` when extracting a submatrix from a Matrix"
     ):
         A[[0], [0]].new(input_mask=expected.S)
     with pytest.raises(
-            TypeError, match="Got Vector `input_mask` when extracting a submatrix from a Matrix"
+        TypeError, match="Got Vector `input_mask` when extracting a submatrix from a Matrix"
     ):
         A(input_mask=expected.S) << A[[0], [0]]
     with pytest.raises(ValueError, match="input_mask"):
@@ -788,11 +903,11 @@ def test_assign_row_scalar(A, v):
     C[:, :](C.S) << 1
 
     with pytest.raises(
-            TypeError, match="Unable to use Vector mask on Matrix assignment to a Matrix"
+        TypeError, match="Unable to use Vector mask on Matrix assignment to a Matrix"
     ):
         C[:, :](v.S) << 1
     with pytest.raises(
-            TypeError, match="Unable to use Vector mask on single element assignment to a Matrix"
+        TypeError, match="Unable to use Vector mask on single element assignment to a Matrix"
     ):
         C[0, 0](v.S) << 1
 
@@ -905,7 +1020,7 @@ def test_assign_row_col_matrix_mask():
     assert C.isequal(result)
 
     with pytest.raises(
-            TypeError, match="Indices for subassign imply Vector submask, but got Matrix mask instead"
+        TypeError, match="Indices for subassign imply Vector submask, but got Matrix mask instead"
     ):
         C[0, :](B.S) << v2
 
@@ -921,7 +1036,7 @@ def test_assign_row_col_matrix_mask():
     assert C.isequal(result)
 
     with pytest.raises(
-            TypeError, match="Indices for subassign imply Vector submask, but got Matrix mask instead"
+        TypeError, match="Indices for subassign imply Vector submask, but got Matrix mask instead"
     ):
         C[:, 0](B.S) << v2
 
@@ -937,7 +1052,7 @@ def test_assign_row_col_matrix_mask():
     assert C.isequal(result)
 
     with pytest.raises(
-            TypeError, match="Indices for subassign imply Vector submask, but got Matrix mask instead"
+        TypeError, match="Indices for subassign imply Vector submask, but got Matrix mask instead"
     ):
         C[:, 0](B.S) << 100
 
@@ -953,7 +1068,7 @@ def test_assign_row_col_matrix_mask():
     assert C.isequal(result)
 
     with pytest.raises(
-            TypeError, match="Indices for subassign imply Vector submask, but got Matrix mask instead"
+        TypeError, match="Indices for subassign imply Vector submask, but got Matrix mask instead"
     ):
         C[:, 0](B.S) << 100
 
@@ -1235,6 +1350,24 @@ def test_apply_indexunary(A):
     assert pickle.loads(pickle.dumps(indexunary.tril[int])) is indexunary.tril[int]
 
 
+@autocompute
+def test_select_by_a_transposed_comparison():
+    """``A.select(A.T == x)`` keeps the entries where ``A.T == x``, as a computed mask does.
+
+    Rewriting it to ``select.valueeq(A, x)`` would drop the transpose and, for a matrix
+    that is not square, the DimensionMismatch.
+    """
+    S = Matrix.from_coo([0, 1], [1, 0], [1, 5], nrows=2, ncols=2)
+    expected = Matrix.from_coo([1], [0], [5], nrows=2, ncols=2)
+    assert S.select(S.T == 1).new().isequal(expected)
+    assert S.select((S.T == 1).new()).new().isequal(expected)
+    # A comparison of S itself can use the rewrite (see Matrix.select)
+    assert S.select(S == 1).new().isequal(Matrix.from_coo([0], [1], [1], nrows=2, ncols=2))
+    B = Matrix.from_coo([0, 1], [1, 2], [1, 1], nrows=2, ncols=3)
+    with pytest.raises(DimensionMismatch):
+        B.select(B.T == 1).new()
+
+
 def test_select(A):
     A3 = Matrix.from_coo([0, 3, 3, 6], [3, 0, 2, 4], [3, 3, 3, 3], nrows=7, ncols=7)
     w1 = A.select(select.valueeq, 3).new()
@@ -1271,6 +1404,59 @@ def test_select(A):
     assert w10.isequal(A3rows)
     assert pickle.loads(pickle.dumps(select.tril)) is select.tril
     assert pickle.loads(pickle.dumps(select.tril[bool])) is select.tril[bool]
+
+
+def test_select_row_and_column_compare_indices_with_the_bound_given():
+    # The bound is the number given, not the comparison's thunk, which is typed to match
+    # the values: with INT8 or UINT8 values 300 becomes infinity, and with FP32 values
+    # 2**24 + 1 rounds (see _index_bound). Regression: row(B < 300) kept all 400 rows,
+    # and row(B > 299) none.
+    n = 400
+    for dtype in ["INT8", "UINT8"]:
+        B = Matrix.from_coo(np.arange(n), np.zeros(n, int), 1, dtype=dtype, nrows=n, ncols=1)
+        assert select.row(B < 300).new().nvals == 300
+        assert select.row(B > 299).new().nvals == 100
+        assert select.row(B <= 299).new().nvals == 300
+        assert select.row(B >= 300).new().nvals == 100
+        assert select.column(B.T <= 299).new().nvals == 300
+        assert select.column(B.T > 299).new().nvals == 100
+        assert select.row(B < 2**70).new().nvals == select.row(B > -(2**70)).new().nvals == n
+    rows = [2**24 - 1, 2**24, 2**24 + 1]
+    F = Matrix.from_coo(rows, [0, 0, 0], [1.0, 2.0, 3.0], dtype="FP32", nrows=2**24 + 3, ncols=1)
+    assert select.row(F < 2**24 + 1).new().to_coo()[0].tolist() == rows[:2]
+    # A fractional bound: i < 2.5 keeps 2, and i > -0.5 keeps 0 (GraphBLAS would truncate
+    # a float thunk)
+    A = Matrix.from_coo(np.arange(5), np.zeros(5, int), 1.0, nrows=5, ncols=1)
+    for expr, expected in [
+        (A < A.nrows / 2, [0, 1, 2]),
+        (A <= 2.5, [0, 1, 2]),
+        (A >= 2.5, [3, 4]),
+        (A > 2.5, [3, 4]),
+        (A > -0.5, [0, 1, 2, 3, 4]),
+        (A < -0.5, []),
+        (A < float("inf"), [0, 1, 2, 3, 4]),
+        (A < Scalar.from_value(2.5), [0, 1, 2]),
+        # A bound that is not a Python or numpy number: the thunk keeps its own type
+        (A < np.array(3), [0, 1, 2]),
+        (A >= np.array(3), [3, 4]),
+        (A < np.True_, [0]),
+    ]:
+        assert select.row(expr).new().to_coo()[0].tolist() == expected, expr
+    assert select.column(A.T < 2.5).new().to_coo()[1].tolist() == [0, 1, 2]
+    w = Vector.from_coo([0], [3])
+    with gb.config.set(autocompute=True):
+        assert select.row(A < w[0]).new().to_coo()[0].tolist() == [0, 1, 2]
+        assert select.row(A >= w[0]).new().to_coo()[0].tolist() == [3, 4]
+    # A comparison with the scalar on the left raises the op's TypeError. Regression: it
+    # raised AttributeError.
+    with pytest.raises(TypeError, match="Bad type for keyword argument `thunk=`"):
+        select.row(A.apply(binary.le, left=3))
+    # NaN compares False with every index, so it keeps none. Regression: NaN became 0, so
+    # < and <= kept row 0, and > and >= the rest.
+    nan = float("nan")
+    for expr in [A < nan, A <= nan, A > nan, A >= nan, A < Scalar.from_value(nan)]:
+        assert select.row(expr).new().nvals == 0, expr
+    assert select.column(A.T >= np.float32(nan)).new().nvals == 0
 
 
 @autocompute
@@ -1422,7 +1608,7 @@ def test_reduce_agg(A):
     assert A.reduce_scalar(agg.count_nonzero).new() == 12
     assert A.reduce_scalar(agg.count_zero).new() == 0
     assert A.reduce_scalar(agg.sum_of_squares).new() == 245
-    assert A.reduce_scalar(agg.hypot).new().isclose(245 ** 0.5)
+    assert A.reduce_scalar(agg.hypot).new().isclose(245**0.5)
     assert A.reduce_scalar(agg.logaddexp).new().isclose(8.6071076)
     assert A.reduce_scalar(agg.logaddexp2).new().isclose(9.2288187)
     assert A.reduce_scalar(agg.mean).new().isclose(47 / 12)
@@ -1454,51 +1640,50 @@ def test_reduce_agg(A):
         B.reduce_scalar(agg.vars, allow_empty=False)
 
 
-@pytest.mark.skipif("not suitesparse")
 def test_reduce_agg_argminmax(A):
     # reduce_rowwise
     expected = Vector.from_coo([0, 1, 2, 3, 4, 5, 6], [1, 6, 5, 0, 5, 2, 4])
-    w1b = A.reduce_rowwise(agg.ss.argmin).new()
+    w1b = A.reduce_rowwise(agg.argmin).new()
     assert w1b.isequal(expected)
-    w1c = A.T.reduce_columnwise(agg.ss.argmin).new()
+    w1c = A.T.reduce_columnwise(agg.argmin).new()
     assert w1c.isequal(expected)
     expected = Vector.from_coo([0, 1, 2, 3, 4, 5, 6], [3, 4, 5, 0, 5, 2, 3])
-    w2b = A.reduce_rowwise(agg.ss.argmax).new()
+    w2b = A.reduce_rowwise(agg.argmax).new()
     assert w2b.isequal(expected)
-    w2c = A.T.reduce_columnwise(agg.ss.argmax).new()
+    w2c = A.T.reduce_columnwise(agg.argmax).new()
     assert w2c.isequal(expected)
 
     # reduce_cols
     expected = Vector.from_coo([0, 1, 2, 3, 4, 5, 6], [3, 0, 5, 0, 6, 2, 1])
-    w7b = A.reduce_columnwise(agg.ss.argmin).new()
+    w7b = A.reduce_columnwise(agg.argmin).new()
     assert w7b.isequal(expected)
-    w7c = A.T.reduce_rowwise(agg.ss.argmin).new()
+    w7c = A.T.reduce_rowwise(agg.argmin).new()
     assert w7c.isequal(expected)
     expected = Vector.from_coo([0, 1, 2, 3, 4, 5, 6], [3, 0, 6, 6, 1, 4, 1])
-    w8b = A.reduce_columnwise(agg.ss.argmax).new()
+    w8b = A.reduce_columnwise(agg.argmax).new()
     assert w8b.isequal(expected)
-    w8c = A.T.reduce_rowwise(agg.ss.argmax).new()
+    w8c = A.T.reduce_rowwise(agg.argmax).new()
     assert w8c.isequal(expected)
 
     # reduce_scalar
     with pytest.raises(
-            ValueError, match="Aggregator argmin may not be used with Matrix.reduce_scalar"
+        ValueError, match="Aggregator argmin may not be used with Matrix.reduce_scalar"
     ):
-        A.reduce_scalar(agg.ss.argmin)
+        A.reduce_scalar(agg.argmin)
 
     silly = agg.Aggregator(
         "silly",
-        composite=[agg.ss.argmin, agg.ss.argmax],
+        composite=[agg.argmin, agg.argmax],
         finalize=lambda x, y, opts: binary.plus(x & y),
-        types=[agg.ss.argmin],
+        types=[agg.argmin],
     )
-    v1 = A.reduce_rowwise(agg.ss.argmin).new()
-    v2 = A.reduce_rowwise(agg.ss.argmax).new()
+    v1 = A.reduce_rowwise(agg.argmin).new()
+    v2 = A.reduce_rowwise(agg.argmax).new()
     v3 = A.reduce_rowwise(silly).new()
     assert v3.isequal(binary.plus(v1 & v2).new())
 
-    v1 = A.reduce_columnwise(agg.ss.argmin).new()
-    v2 = A.reduce_columnwise(agg.ss.argmax).new()
+    v1 = A.reduce_columnwise(agg.argmin).new()
+    v2 = A.reduce_columnwise(agg.argmax).new()
     v3 = A.reduce_columnwise(silly).new()
     assert v3.isequal(binary.plus(v1 & v2).new())
 
@@ -1506,102 +1691,133 @@ def test_reduce_agg_argminmax(A):
         A.reduce_scalar(silly).new()
 
 
-@pytest.mark.skipif("not suitesparse")
+def test_reduce_agg_argminmax_empty_rows():
+    """``argmin`` and ``argmax`` skip the empty rows and columns of a matrix.
+
+    Here 3 of 4 rows and 3 of 4 columns are nonempty, so the diagonal of mins (or maxes)
+    gets its missing entry filled (see ``_scaling_diag``).
+    """
+    #    0 1 2 3
+    # 0 [5 2 - 2]
+    # 1 [- - - -]
+    # 2 [- 3 - 3]
+    # 3 [1 - - 4]
+    A = Matrix.from_coo(
+        [0, 0, 0, 2, 2, 3, 3], [0, 1, 3, 1, 3, 0, 3], [5, 2, 2, 3, 3, 1, 4], nrows=4, ncols=4
+    )
+    for aggr, rows, cols in [
+        (agg.argmin, [1, 1, 0], [3, 0, 0]),
+        (agg.argmax, [0, 1, 3], [0, 2, 3]),
+    ]:
+        expected = Vector.from_coo([0, 2, 3], rows, size=4)
+        assert A.reduce_rowwise(aggr).new().isequal(expected, check_dtype=True)
+        assert A.T.reduce_columnwise(aggr).new().isequal(expected, check_dtype=True)
+        expected = Vector.from_coo([0, 1, 3], cols, size=4)
+        assert A.reduce_columnwise(aggr).new().isequal(expected, check_dtype=True)
+        assert A.T.reduce_rowwise(aggr).new().isequal(expected, check_dtype=True)
+
+
 def test_reduce_agg_firstlast(A):
     # reduce_rowwise
-    w1 = A.reduce_rowwise(agg.ss.first).new()
+    w1 = A.reduce_rowwise(agg.first).new()
     expected = Vector.from_coo([0, 1, 2, 3, 4, 5, 6], [2, 8, 1, 3, 7, 1, 5])
     assert w1.isequal(expected)
-    w1b = A.T.reduce_columnwise(agg.ss.first).new()
+    w1b = A.T.reduce_columnwise(agg.first).new()
     assert w1b.isequal(expected)
-    w2 = A.reduce_rowwise(agg.ss.last).new()
+    w2 = A.reduce_rowwise(agg.last).new()
     expected = Vector.from_coo([0, 1, 2, 3, 4, 5, 6], [3, 4, 1, 3, 7, 1, 3])
     assert w2.isequal(expected)
-    w2b = A.T.reduce_columnwise(agg.ss.last).new()
+    w2b = A.T.reduce_columnwise(agg.last).new()
     assert w2b.isequal(expected)
 
     # reduce_columnwise
-    w3 = A.reduce_columnwise(agg.ss.first).new()
+    w3 = A.reduce_columnwise(agg.first).new()
     expected = Vector.from_coo([0, 1, 2, 3, 4, 5, 6], [3, 2, 3, 3, 8, 1, 4])
     assert w3.isequal(expected)
-    w3b = A.T.reduce_rowwise(agg.ss.first).new()
+    w3b = A.T.reduce_rowwise(agg.first).new()
     assert w3b.isequal(expected)
-    w4 = A.reduce_columnwise(agg.ss.last).new()
+    w4 = A.reduce_columnwise(agg.last).new()
     expected = Vector.from_coo([0, 1, 2, 3, 4, 5, 6], [3, 2, 5, 7, 3, 7, 4])
     assert w4.isequal(expected)
-    w4b = A.T.reduce_rowwise(agg.ss.last).new()
+    w4b = A.T.reduce_rowwise(agg.last).new()
     assert w4b.isequal(expected)
 
     # reduce_scalar
-    w5 = A.reduce_scalar(agg.ss.first).new()
+    w5 = A.reduce_scalar(agg.first).new()
     assert w5 == 2
-    w6 = A.reduce_scalar(agg.ss.last).new()
+    w6 = A.reduce_scalar(agg.last).new()
     assert w6 == 3
+    assert A.reduce_rowwise("first").new().isequal(w1)
+    assert A.reduce_scalar("first").new() == w5
+    for B in [Matrix(float, nrows=0, ncols=0), Matrix(float, nrows=0, ncols=3)]:
+        assert B.reduce_scalar(agg.first).new().is_empty
+        assert B.reduce_scalar(agg.last).new().is_empty
     B = Matrix(float, nrows=2, ncols=3)
-    assert B.reduce_scalar(agg.ss.first).new().is_empty
-    assert B.reduce_scalar(agg.ss.last).new().is_empty
-    w7 = B.reduce_rowwise(agg.ss.first).new()
+    assert B.reduce_scalar(agg.first).new().is_empty
+    assert B.reduce_scalar(agg.last).new().is_empty
+    w7 = B.reduce_rowwise(agg.first).new()
     assert w7.isequal(Vector(float, size=B.nrows))
-    w8 = B.reduce_columnwise(agg.ss.last).new()
+    w8 = B.reduce_columnwise(agg.last).new()
     assert w8.isequal(Vector(float, size=B.ncols))
 
     silly = agg.Aggregator(
         "silly",
-        composite=[agg.ss.first, agg.ss.last],
+        composite=[agg.first, agg.last],
         finalize=lambda x, y, opts: binary.plus(x & y),
-        types=[agg.ss.first],
+        types=[agg.first],
     )
-    v1 = A.reduce_rowwise(agg.ss.first).new()
-    v2 = A.reduce_rowwise(agg.ss.last).new()
+    v1 = A.reduce_rowwise(agg.first).new()
+    v2 = A.reduce_rowwise(agg.last).new()
     v3 = A.reduce_rowwise(silly).new()
     assert v3.isequal(binary.plus(v1 & v2).new())
 
-    s1 = A.reduce_scalar(agg.ss.first).new()
-    s2 = A.reduce_scalar(agg.ss.last).new()
+    s1 = A.reduce_scalar(agg.first).new()
+    s2 = A.reduce_scalar(agg.last).new()
     s3 = A.reduce_scalar(silly).new()
     assert s3.isequal(s1.value + s2.value)
+    for B in [Matrix(float, nrows=2, ncols=3), Matrix(float, nrows=0, ncols=3)]:
+        assert B.reduce_scalar(silly).new().is_empty
 
 
-@pytest.mark.skipif("not suitesparse")
 def test_reduce_agg_firstlast_index(A):
     # reduce_rowwise
-    w1 = A.reduce_rowwise(agg.ss.first_index).new()
+    w1 = A.reduce_rowwise(agg.first_index).new()
     expected = Vector.from_coo([0, 1, 2, 3, 4, 5, 6], [1, 4, 5, 0, 5, 2, 2])
     assert w1.isequal(expected)
-    w1b = A.T.reduce_columnwise(agg.ss.first_index).new()
+    w1b = A.T.reduce_columnwise(agg.first_index).new()
     assert w1b.isequal(expected)
-    w2 = A.reduce_rowwise(agg.ss.last_index).new()
+    w2 = A.reduce_rowwise(agg.last_index).new()
     expected = Vector.from_coo([0, 1, 2, 3, 4, 5, 6], [3, 6, 5, 2, 5, 2, 4])
     assert w2.isequal(expected)
-    w2b = A.T.reduce_columnwise(agg.ss.last_index).new()
+    w2b = A.T.reduce_columnwise(agg.last_index).new()
     assert w2b.isequal(expected)
 
     # reduce_columnwise
-    w3 = A.reduce_columnwise(agg.ss.first_index).new()
+    w3 = A.reduce_columnwise(agg.first_index).new()
     expected = Vector.from_coo([0, 1, 2, 3, 4, 5, 6], [3, 0, 3, 0, 1, 2, 1])
     assert w3.isequal(expected)
-    w3b = A.T.reduce_rowwise(agg.ss.first_index).new()
+    w3b = A.T.reduce_rowwise(agg.first_index).new()
     assert w3b.isequal(expected)
-    w4 = A.reduce_columnwise(agg.ss.last_index).new()
+    w4 = A.reduce_columnwise(agg.last_index).new()
     expected = Vector.from_coo([0, 1, 2, 3, 4, 5, 6], [3, 0, 6, 6, 6, 4, 1])
     assert w4.isequal(expected)
-    w4b = A.T.reduce_rowwise(agg.ss.last_index).new()
+    w4b = A.T.reduce_rowwise(agg.last_index).new()
     assert w4b.isequal(expected)
 
     # reduce_scalar
     with pytest.raises(ValueError, match="Aggregator first_index may not"):
-        A.reduce_scalar(agg.ss.first_index).new()
+        A.reduce_scalar(agg.first_index).new()
     with pytest.raises(ValueError, match="Aggregator last_index may not"):
-        A.reduce_scalar(agg.ss.last_index).new()
+        A.reduce_scalar(agg.last_index).new()
 
     silly = agg.Aggregator(
         "silly",
-        composite=[agg.ss.first_index, agg.ss.last_index],
+        composite=[agg.first_index, agg.last_index],
         finalize=lambda x, y, opts: binary.plus(x & y),
-        types=[agg.ss.first_index],
+        types=[agg.first_index],
     )
-    v1 = A.reduce_rowwise(agg.ss.first_index).new()
-    v2 = A.reduce_rowwise(agg.ss.last_index).new()
+    v1 = A.reduce_rowwise(agg.first_index).new()
+    v2 = A.reduce_rowwise(agg.last_index).new()
     v3 = A.reduce_rowwise(silly).new()
     assert v3.isequal(binary.plus(v1 & v2).new())
 
@@ -1609,21 +1825,106 @@ def test_reduce_agg_firstlast_index(A):
         A.reduce_scalar(silly).new()
 
 
+def test_reduce_agg_firstlast_uint64():
+    """``first`` and ``last`` return UINT64 values exactly, not rounded through FP64."""
+    big = 2**63 + 1
+    A = Matrix.from_coo([0, 0, 1], [1, 2, 1], [big, big + 2, big + 4], dtype="UINT64")
+    expected = Vector.from_coo([0, 1], [big, big + 4], dtype="UINT64")
+    assert A.reduce_rowwise(agg.first).new().isequal(expected, check_dtype=True)
+    expected = Vector.from_coo([1, 2], [big + 4, big + 2], dtype="UINT64")
+    assert A.reduce_columnwise(agg.last).new().isequal(expected, check_dtype=True)
+
+
+def test_reduce_agg_position_int32_large():
+    """Positions of 2**31 or more come back exact when the values are INT32."""
+    big = 2**40
+    A = Matrix.from_coo(
+        [0, 0, big], [big, big + 5, 1], [7, 3, 5], dtype="INT32", nrows=2**41, ncols=2**41
+    )
+    for aggr, rows, cols in [
+        (agg.first_index, [big, 1], [big, 0, 0]),
+        (agg.last_index, [big + 5, 1], [big, 0, 0]),
+        (agg.argmin, [big + 5, 1], [big, 0, 0]),
+    ]:
+        expected = Vector.from_coo([0, big], rows, size=2**41)
+        assert A.reduce_rowwise(aggr).new().isequal(expected, check_dtype=True)
+        expected = Vector.from_coo([1, big, big + 5], cols, size=2**41)
+        assert A.reduce_columnwise(aggr).new().isequal(expected, check_dtype=True)
+    expected = Vector.from_coo([0, big], [7, 5], dtype="INT32", size=2**41)
+    assert A.reduce_rowwise(agg.first).new().isequal(expected, check_dtype=True)
+    assert A.reduce_scalar(agg.first).new() == 7
+    assert A.reduce_scalar(agg.last).new() == 5
+
+
+def test_reduce_agg_position_mask_accum(A):
+    """A position aggregator stores with a mask, ``replace`` or an accumulator.
+
+    Each store matches the same store of the computed result, ``expr.new()``.
+    """
+    mask = Vector.from_coo([0, 2, 3, 6], [True, False, True, True], size=7)
+    aggs = [agg.argmin, agg.argmax, agg.first, agg.last, agg.first_index, agg.last_index]
+    stores = [{"mask": mask.V}, {"mask": ~mask.S, "replace": True}, {"accum": binary.plus}]
+    for aggr, B, kwargs in itertools.product(aggs, [A, A.T], stores):
+        for expr in [B.reduce_rowwise(aggr), B.reduce_columnwise(aggr)]:
+            w1 = Vector.from_coo([1, 2, 5], [10, 20, 50], dtype=expr.dtype, size=7)
+            w2 = w1.dup()
+            w1(**kwargs) << expr
+            w2(**kwargs) << expr.new()
+            assert w1.isequal(w2, check_dtype=True)
+    for aggr, B, is_cscalar in itertools.product([agg.first, agg.last], [A, A.T], [True, False]):
+        s = Scalar.from_value(10, is_cscalar=is_cscalar)
+        s(accum=binary.plus) << B.reduce_scalar(aggr)
+        assert s == B.reduce_scalar(aggr).new() + 10
+
+
 def test_reduce_agg_empty():
-    A = Matrix("UINT8", nrows=3, ncols=4)
-    for B in [A, A.T]:
-        ve = Vector(bool, size=B.nrows)
-        we = Vector(bool, size=B.ncols)
-        for attr, aggr in vars(agg).items():
-            if not isinstance(aggr, agg.Aggregator):
-                continue
-            v = B.reduce_rowwise(aggr).new()
-            assert ve.isequal(v)
-            w = B.reduce_columnwise(aggr).new()
-            assert we.isequal(w)
-            if attr not in {"argmin", "argmax", "first_index", "last_index"}:
-                s = B.reduce_scalar(aggr).new()
-                assert compute(s.value) is None
+    """Each aggregator returns an empty result on a Matrix without entries, of any shape."""
+    for nrows, ncols in [(3, 4), (0, 4), (3, 0), (0, 0)]:
+        A = Matrix("UINT8", nrows=nrows, ncols=ncols)
+        for B in [A, A.T]:
+            ve = Vector(bool, size=B.nrows)
+            we = Vector(bool, size=B.ncols)
+            for attr, aggr in op_items(agg):
+                if not isinstance(aggr, agg.Aggregator):
+                    continue
+                v = B.reduce_rowwise(aggr).new()
+                assert ve.isequal(v)
+                w = B.reduce_columnwise(aggr).new()
+                assert we.isequal(w)
+                if attr not in {"argmin", "argmax", "first_index", "last_index"}:
+                    s = B.reduce_scalar(aggr).new()
+                    assert compute(s.value) is None
+                    for is_cscalar in [True, False]:
+                        t = Scalar.from_value(1, dtype=s.dtype, is_cscalar=is_cscalar)
+                        t << B.reduce_scalar(aggr)
+                        assert t.is_empty
+
+
+def test_reduce_scalar_agg_count_exists(A):
+    """``agg.count`` and ``agg.exists`` on a whole Matrix store like any other reduce.
+
+    They accumulate, return empty on an empty Matrix, and wrap a count in INT8.
+    """
+    s = Scalar.from_value(10, is_cscalar=True)
+    s(accum=binary.plus) << A.T.reduce_scalar(agg.count)
+    assert s == 22
+    for is_cscalar in [True, False]:
+        g = Scalar.from_value(10, is_cscalar=is_cscalar)
+        g << Matrix(int, nrows=2, ncols=2).reduce_scalar(agg.exists)
+        assert g.is_empty
+    B = Matrix.from_coo(np.arange(300), np.arange(300), 1)
+    assert B.reduce_scalar(agg.count[dtypes.INT8]).new() == 300 - 256
+    assert B.reduce_scalar(agg.exists).new() == 1
+    assert A.reduce_scalar(agg.mean).new() == 47 / 12
+
+
+def test_reduce_agg_logaddexp2_integers():
+    """logaddexp2 on integers computes 2**x in floating point, as on floats."""
+    A = Matrix.from_coo([0, 0, 1], [0, 1, 1], [-1, -1, 70])
+    expected = Vector.from_coo([0, 1], [0.0, 70.0])
+    assert A.reduce_rowwise(agg.logaddexp2).new().isclose(expected)
+    assert A.dup(float).reduce_rowwise(agg.logaddexp2).new().isclose(expected)
+    assert A.reduce_scalar(agg.logaddexp2).new().isclose(np.logaddexp2.reduce([-1, -1, 70]))
 
 
 @pytest.mark.skipif("not supports_udfs")
@@ -1850,6 +2151,39 @@ def test_isclose(A, v):
     assert C6.isclose(A, rel_tol=1e-3)
 
 
+def test_isclose_infinity():
+    # As in math.isclose, an infinity is close only to itself; see
+    # test_vector.test_isclose_infinity
+    from graphblas.core.vector import _isclose_recipe
+
+    values = [math.inf, -math.inf, 1.0, 0.0, math.nan]
+    for x, y in itertools.product(values, repeat=2):
+        left = Matrix.from_coo([0, 1], [1, 0], [x, 5.0])
+        right = Matrix.from_coo([0, 1], [1, 0], [y, 5.0])
+        for abs_tol in [0.0, math.inf]:
+            expected = math.isclose(x, y, rel_tol=1e-7, abs_tol=abs_tol)
+            if supports_udfs:
+                assert left.isclose(right, abs_tol=abs_tol) is expected, (x, y)
+            assert _isclose_recipe(left, right, 1e-7, abs_tol) is expected, (x, y)
+
+
+def test_isclose_integers_do_not_wrap():
+    # Regression: x - y or abs(x) wrapped in an integer type; see
+    # test_vector.ISCLOSE_WRAPPING_CASES
+    from graphblas.core.vector import _isclose_recipe
+
+    from .test_vector import ISCLOSE_WRAPPING_CASES
+
+    for xtype, ytype, x, y, rel_tol in ISCLOSE_WRAPPING_CASES:
+        expected = math.isclose(x, y, rel_tol=rel_tol)
+        for (lt, lv), (rt, rv) in [((xtype, x), (ytype, y)), ((ytype, y), (xtype, x))]:
+            left = Matrix.from_coo([0, 1], [1, 0], [lv, 5], dtype=lt)
+            right = Matrix.from_coo([1, 0], [0, 1], [rv, 5], dtype=rt).T
+            if supports_udfs:
+                assert left.isclose(right, rel_tol=rel_tol) is expected, (lt, lv, rt, rv)
+            assert _isclose_recipe(left, right, rel_tol, 0.0) is expected, (lt, lv, rt, rv)
+
+
 @pytest.mark.slow
 def test_transpose_equals(A):
     data = [
@@ -1886,7 +2220,7 @@ def test_transpose_exceptional():
     with pytest.raises(TypeError, match="not callable"):
         B.T()[1, 0] << 10
     # with pytest.raises(AttributeError):
-    # should use new instead--Now okay.
+    # should use new instead. Now okay.
     assert B.T.dup().isequal(B.T.new())
     # Not exceptional, but while we're here...
     C = B.T.new(mask=A.V)
@@ -2084,12 +2418,16 @@ def test_ss_import_export(A, do_iso, methods):
         assert A5.isequal(A)
         assert A5.ss.is_iso is do_iso
     d["bitmap"] = np.concatenate([d["bitmap"], d["bitmap"]], axis=0)
+    if not do_iso:
+        # Values for the whole bitmap; GraphBLAS reads them all
+        d["values"] = np.concatenate([d["values"], d["values"]], axis=0)
     B5b = Matrix.ss.import_any(**d)
     if in_method == "import":
         # B5b == [A, A] (i.e, get 2d shape from bitmap first if possible)
         assert B5b.nvals == 2 * A.nvals
         assert B5b.nrows == 2 * A.nrows
         assert B5b.ncols == A.ncols
+        assert B5b[7:, :].new().isequal(A)
     else:
         A5.ss.pack_any(**d)
         assert A5.isequal(A)
@@ -2422,12 +2760,12 @@ def test_ss_import_export_auto(A, do_iso, methods):
         "cooc",
     ]:
         for (
-                sort,
-                raw,
-                import_format,
-                give_ownership,
-                take_ownership,
-                import_name,
+            sort,
+            raw,
+            import_format,
+            give_ownership,
+            take_ownership,
+            import_name,
         ) in itertools.product(
             [False, True],
             [False, True],
@@ -2473,11 +2811,11 @@ def test_ss_import_export_auto(A, do_iso, methods):
     C_orig = C.dup()
     for format in ["fullr", "fullc"]:
         for raw, import_format, give_ownership, take_ownership, import_name in itertools.product(
-                [False, True],
-                [format, None],
-                [False, True],
-                [False, True],
-                ["any", format],
+            [False, True],
+            [format, None],
+            [False, True],
+            [False, True],
+            ["any", format],
         ):
             assert C.shape == (C.nrows, C.ncols)
             C2 = C.dup() if give_ownership or out_method == "unpack" else C
@@ -2603,12 +2941,14 @@ def test_iter(A):
         zip(
             [3, 0, 3, 5, 6, 0, 6, 1, 6, 2, 4, 1],
             [0, 1, 2, 2, 2, 3, 3, 4, 4, 5, 5, 6],
+            strict=True,
         )
     )
     assert set(A.T) == set(
         zip(
             [0, 1, 2, 2, 2, 3, 3, 4, 4, 5, 5, 6],
             [3, 0, 3, 5, 6, 0, 6, 1, 6, 2, 4, 1],
+            strict=True,
         )
     )
 
@@ -2646,7 +2986,7 @@ def test_not_to_array(A):
     with pytest.raises(TypeError, match="Matrix can't be directly converted to a numpy array"):
         np.array(A)
     with pytest.raises(
-            TypeError, match="TransposedMatrix can't be directly converted to a numpy array"
+        TypeError, match="TransposedMatrix can't be directly converted to a numpy array"
     ):
         np.array(A.T)
 
@@ -2731,8 +3071,8 @@ def test_ss_split(A):
     for results in [A.ss.split([4, 3]), A.ss.split([[4, None], 3], name="split")]:
         row_boundaries = [0, 4, 7]
         col_boundaries = [0, 3, 6, 7]
-        for i, (i1, i2) in enumerate(zip(row_boundaries[:-1], row_boundaries[1:])):
-            for j, (j1, j2) in enumerate(zip(col_boundaries[:-1], col_boundaries[1:])):
+        for i, (i1, i2) in enumerate(itertools.pairwise(row_boundaries)):
+            for j, (j1, j2) in enumerate(itertools.pairwise(col_boundaries)):
                 expected = A[i1:i2, j1:j2].new()
                 assert expected.isequal(results[i][j])
     with pytest.raises(DimensionMismatch):
@@ -2745,14 +3085,14 @@ def test_ss_concat(A, v):
     assert B1.dtype == "FP64"
     expected = Matrix(A.dtype, nrows=A.nrows, ncols=2 * A.ncols)
     expected[:, : A.ncols] = A
-    expected[:, A.ncols:] = A
+    expected[:, A.ncols :] = A
     assert B1.isequal(expected)
 
     B2 = Matrix(A.dtype, nrows=2 * A.nrows, ncols=A.ncols)
     B2.ss.concat([[A], [A]])
     expected = Matrix(A.dtype, nrows=2 * A.nrows, ncols=A.ncols)
     expected[: A.nrows, :] = A
-    expected[A.nrows:, :] = A
+    expected[A.nrows :, :] = A
     assert B2.isequal(expected)
 
     tiles = A.ss.split([4, 3])
@@ -2783,7 +3123,7 @@ def test_ss_concat(A, v):
     B4 = gb.ss.concat([[v], [v]])
     expected = Matrix(v.dtype, nrows=2 * v.size, ncols=1)
     expected[: v.size, 0] = v
-    expected[v.size:, 0] = v
+    expected[v.size :, 0] = v
     assert B4.isequal(expected)
 
     B5 = gb.ss.concat([[A, v]])
@@ -2792,7 +3132,7 @@ def test_ss_concat(A, v):
     expected[:, A.ncols] = v
     assert B5.isequal(expected)
 
-    with pytest.raises(TypeError, match=""):
+    with pytest.raises(TypeError):
         gb.ss.concat([v, [v]])
     with pytest.raises(TypeError):
         gb.ss.concat([[v], v])
@@ -2805,6 +3145,8 @@ def test_ss_nbytes(A):
 
 @autocompute
 def test_auto(A, v):
+    from graphblas.core.infix import MatrixEwiseMultExpr
+
     expected = binary.land[bool](A & A).new()
     B = A.dup(dtype=bool)
     for expr in [(B & B), binary.land[bool](A & A)]:
@@ -2827,14 +3169,26 @@ def test_auto(A, v):
             "__and__",
             "__or__",
             # "kronecker",
+            "__rand__",
+            "__ror__",
         ]:
+            # print(type(expr).__name__, method)
             val1 = getattr(expected, method)(expected).new()
-            val2 = getattr(expected, method)(expr)
-            val3 = getattr(expr, method)(expected)
-            val4 = getattr(expr, method)(expr)
-            assert val1.isequal(val2)
-            assert val1.isequal(val3)
-            assert val1.isequal(val4)
+            if method in {"__or__", "__ror__"} and type(expr) is MatrixEwiseMultExpr:
+                # Doing e.g. `plus(A & B | C)` isn't allowed; make user be explicit
+                with pytest.raises(TypeError):
+                    val2 = getattr(expected, method)(expr)
+                with pytest.raises(TypeError):
+                    val3 = getattr(expr, method)(expected)
+                with pytest.raises(TypeError):
+                    val4 = getattr(expr, method)(expr)
+            else:
+                val2 = getattr(expected, method)(expr)
+                assert val1.isequal(val2)
+                val3 = getattr(expr, method)(expected)
+                assert val1.isequal(val3)
+                val4 = getattr(expr, method)(expr)
+                assert val1.isequal(val4)
         for method in ["reduce_rowwise", "reduce_columnwise", "reduce_scalar"]:
             s1 = getattr(expected, method)(monoid.lor).new()
             s2 = getattr(expr, method)(monoid.lor)
@@ -2913,6 +3267,7 @@ def test_expr_is_like_matrix(A):
         "__call__",
         "__del__",
         "__delitem__",
+        "__getattr__",
         "__lshift__",
         "__setitem__",
         "_assign_element",
@@ -2938,11 +3293,11 @@ def test_expr_is_like_matrix(A):
         "from_dicts",
         "from_edgelist",
         "from_scalar",
-        "from_values",
         "resize",
+        "setdiag",
         "update",
     }
-    ignore = {"__sizeof__"}
+    ignore = {"__sizeof__", "_ewise_add", "_ewise_mult", "_ewise_union", "_mxm", "_mxv"}
     assert attrs - expr_attrs - ignore == expected, (
         "If you see this message, you probably added a method to Matrix.  You may need to "
         "add an entry to `matrix` or `matrix_vector` set in `graphblas.core.automethods` "
@@ -2979,6 +3334,7 @@ def test_index_expr_is_like_matrix(A):
     expected = {
         "__del__",
         "__delitem__",
+        "__getattr__",
         "__setitem__",
         "_assign_element",
         "_delete_element",
@@ -3002,11 +3358,11 @@ def test_index_expr_is_like_matrix(A):
         "from_dense",
         "from_dicts",
         "from_edgelist",
-        "from_values",
         "from_scalar",
         "resize",
+        "setdiag",
     }
-    ignore = {"__sizeof__"}
+    ignore = {"__sizeof__", "_ewise_add", "_ewise_mult", "_ewise_union", "_mxm", "_mxv"}
     assert attrs - expr_attrs - ignore == expected, (
         "If you see this message, you probably added a method to Matrix.  You may need to "
         "add an entry to `matrix` or `matrix_vector` set in `graphblas.core.automethods` "
@@ -3032,7 +3388,7 @@ def test_dup_expr(A):
     result = (A + A).dup(float, clear=True)
     assert result.isequal(A.dup(float, clear=True), check_dtype=True)
     result = (A * A).dup(mask=A.V)
-    assert result.isequal((A ** 2).new(mask=A.V))
+    assert result.isequal((A**2).new(mask=A.V))
     result = A[:, :].dup()
     assert result.isequal(A)
     result = A[:, :].dup(clear=True)
@@ -3047,6 +3403,23 @@ def test_dup_expr(A):
 
 
 @pytest.mark.skipif("not suitesparse")
+@pytest.mark.parametrize(
+    "fmt", ["csr", "csc", "hypercsr", "hypercsc", "bitmapr", "bitmapc", "fullr", "fullc"]
+)
+@pytest.mark.parametrize("order", ["rowwise", "columnwise"])
+def test_ss_flatten_size(fmt, order):
+    # SuiteSparse holds a Vector by column. Regression: flattening a Matrix held by row
+    # gave a Vector whose .size was 1, though isequal and to_coo looked right.
+    A = Matrix.from_coo([0, 0, 0, 1, 1, 1], [0, 1, 2, 0, 1, 2], [1, 2, 3, 4, 5, 6])
+    B = Matrix.ss.import_any(**A.ss.export(format=fmt))
+    v = B.ss.flatten(order=order)
+    expected = A.to_dense().ravel(order="C" if order == "rowwise" else "F").tolist()
+    assert v.size == 6
+    assert [v.get(i) for i in range(6)] == expected
+    assert v.dup().size == 6
+
+
+@pytest.mark.skipif("not suitesparse")
 def test_ss_flatten(A):
     data = [
         [3, 0, 3, 5, 6, 0, 6, 1, 6, 2, 4, 1],
@@ -3054,7 +3427,7 @@ def test_ss_flatten(A):
         [3, 2, 3, 1, 5, 3, 7, 8, 3, 1, 7, 4],
     ]
     # row-wise
-    indices = [row * A.ncols + col for row, col in zip(data[0], data[1])]
+    indices = [row * A.ncols + col for row, col in zip(data[0], data[1], strict=True)]
     expected = Vector.from_coo(indices, data[2], size=A.nrows * A.ncols)
     for fmt in ["csr", "hypercsr", "bitmapr"]:
         B = Matrix.ss.import_any(**A.ss.export(format=fmt))
@@ -3073,7 +3446,7 @@ def test_ss_flatten(A):
     assert C.isequal(B)
 
     # column-wise
-    indices = [col * A.nrows + row for row, col in zip(data[0], data[1])]
+    indices = [col * A.nrows + row for row, col in zip(data[0], data[1], strict=True)]
     expected = Vector.from_coo(indices, data[2], size=A.nrows * A.ncols)
     for fmt in ["csc", "hypercsc", "bitmapc"]:
         B = Matrix.ss.import_any(**A.ss.export(format=fmt))
@@ -3137,6 +3510,10 @@ def test_autocompute_argument_messages(A, v):
     with pytest.raises(TypeError, match="autocompute"):
         A.ewise_mult(A & A)
     with pytest.raises(TypeError, match="autocompute"):
+        A.ewise_mult(binary.plus(A & A))
+    with pytest.raises(TypeError, match="autocompute"):
+        A.ewise_mult(A + A)
+    with pytest.raises(TypeError, match="autocompute"):
         A.mxv(A @ v)
 
 
@@ -3158,8 +3535,8 @@ def test_infix_sugar(A):
     if shouldhave(binary.numpy, "mod"):
         assert binary.numpy.mod(A, 2).isequal(A % 2)
         assert binary.numpy.mod(5, A).isequal(5 % A)
-    assert binary.pow(A, 2).isequal(A ** 2)
-    assert binary.pow(2, A).isequal(2 ** A)
+    assert binary.pow(A, 2).isequal(A**2)
+    assert binary.pow(2, A).isequal(2**A)
     assert binary.pow(A, 2).isequal(pow(A, 2))
     assert unary.ainv(A).isequal(-A)
     assert unary.ainv(A.T).isequal(-A.T)
@@ -3409,7 +3786,7 @@ def test_ss_lastk(A):
 @pytest.mark.slow
 def test_ss_compactify(A, do_iso):
     if do_iso:
-        r, c, v = A.to_coo()
+        r, c, _v = A.to_coo()
         A = Matrix.from_coo(r, c, 1)
     rows = [0, 0, 1, 1, 2, 3, 3, 4, 5, 6, 6, 6]
     new_cols = [0, 1, 0, 1, 0, 0, 1, 0, 0, 0, 1, 2]
@@ -3537,15 +3914,6 @@ def test_ss_compactify(A, do_iso):
         A.ss.compactify("bad_how")
 
 
-def test_deprecated(A):
-    with pytest.warns(DeprecationWarning):
-        A.to_values()
-    with pytest.warns(DeprecationWarning):
-        A.T.to_values()
-    with pytest.warns(DeprecationWarning):
-        A.from_values([1], [2], [3])
-
-
 def test_ndim(A):
     assert A.ndim == 2
     assert A.ewise_mult(A).ndim == 2
@@ -3617,9 +3985,9 @@ def test_ss_iteration(A):
     assert not list(B.ss.itervalues())
     assert not list(B.ss.iteritems())
     rows, columns, values = A.to_coo()
-    assert sorted(zip(rows, columns)) == sorted(A.ss.iterkeys())
+    assert sorted(zip(rows, columns, strict=True)) == sorted(A.ss.iterkeys())
     assert sorted(values) == sorted(A.ss.itervalues())
-    assert sorted(zip(rows, columns, values)) == sorted(A.ss.iteritems())
+    assert sorted(zip(rows, columns, values, strict=True)) == sorted(A.ss.iteritems())
     N = rows.size
 
     A = Matrix.ss.import_bitmapr(**A.ss.export("bitmapr"))
@@ -3682,11 +4050,12 @@ def test_udt():
     assert s == t
     t = A.reduce_scalar(monoid.any, allow_empty=False).new()
     assert s == t
-    A << binary.first(1, A)
+    # A literal fills every field by type; an int does not fit the bool field, True does.
+    A << binary.first(True, A)
     assert A.isequal(ones)
     A << binary.first(s, A)
     assert A.isequal(zeros)
-    A << binary.second(A, 1)
+    A << binary.second(A, True)
     assert A.isequal(ones)
     A << binary.second(A, s)
     assert A.isequal(zeros)
@@ -3711,21 +4080,17 @@ def test_udt():
     assert Matrix.from_csc(*A.to_csc()).isequal(A)
 
     # Just make sure these work
-    for aggop in [agg.any_value, agg.count]:
+    for aggop in [agg.any_value, agg.count, agg.first, agg.last]:
         A.reduce_rowwise(aggop).new()
         A.reduce_columnwise(aggop).new()
         A.reduce_scalar(aggop).new()
+    for aggop in [agg.first_index, agg.last_index]:
+        A.reduce_rowwise(aggop).new()
+        A.reduce_columnwise(aggop).new()
     if suitesparse:
         result = unary.ss.positioni(A).new()
         expected = Matrix.from_coo([0, 0, 1, 1], [0, 1, 0, 1], [0, 0, 1, 1])
         assert result.isequal(expected)
-        for aggop in [agg.ss.first, agg.ss.last]:
-            A.reduce_rowwise(aggop).new()
-            A.reduce_columnwise(aggop).new()
-            A.reduce_scalar(aggop).new()
-        for aggop in [agg.ss.first_index, agg.ss.last_index]:
-            A.reduce_rowwise(aggop).new()
-            A.reduce_columnwise(aggop).new()
     A.clear()
     A[[0, 1], 1] = [(2, 3), (4, 5)]
     expected = Matrix.from_coo([0, 1], [1, 1], [(2, 3), (4, 5)], dtype=udt)
@@ -3837,11 +4202,11 @@ def test_to_coo_sort():
     rng.shuffle(r)
     rng.shuffle(c)
     A = Matrix.from_coo(r, c, r, nrows=N, ncols=N)
-    rows, cols, values = A.to_coo(sort=False)
+    rows, cols, _values = A.to_coo(sort=False)
     A = Matrix.from_coo(r, c, r, nrows=N, ncols=N)
-    rows, cols, values = A.to_coo(sort=True)
+    rows, cols, _values = A.to_coo(sort=True)
     assert_array_equal(rows, expected_rows)
-    rows, cols, values = A.T.to_coo(sort=True)
+    rows, cols, _values = A.T.to_coo(sort=True)
     assert_array_equal(cols, expected_rows)
 
 
@@ -3878,7 +4243,7 @@ def test_get(A):
     assert compute(A.T.get(0, 1)) is None
     assert A.T.get(1, 0) == 2
     assert A.get(0, 1, "mittens") == 2
-    assert type(compute(A.get(0, 1))) is int
+    assert isinstance(compute(A.get(0, 1)), int)
     with pytest.raises(ValueError, match="Bad row, col"):
         # Not yet supported
         A.get(0, [0, 1])
@@ -3895,7 +4260,7 @@ def test_bool_as_mask(A):
 @pytest.mark.skipif("not suitesparse")
 def test_ss_serialize(A):
     for compression, level, nthreads in itertools.product(
-            [None, "none", "default", "lz4", "lz4hc", "zstd"], [None, 1, 5, 9], [None, -1, 1, 10]
+        [None, "none", "default", "lz4", "lz4hc", "zstd"], [None, 1, 5, 9], [None, -1, 1, 10]
     ):
         if level is not None and compression not in {"lz4hc", "zstd"}:
             with pytest.raises(TypeError, match="level argument"):
@@ -4063,10 +4428,11 @@ def test_ss_pack_hyperhash(A):
     Y = C.ss.unpack_hyperhash()
     Y = C.ss.unpack_hyperhash(compute=True)
     assert C.ss.unpack_hyperhash() is None
-    assert Y.nrows == C.nrows
-    C.ss.pack_hyperhash(Y)
-    assert Y.gb_obj[0] == gb.core.NULL
-    assert C.ss.unpack_hyperhash() is not None
+    if Y is not None:  # hyperhash may or may not be computed
+        assert Y.nrows == C.nrows
+        C.ss.pack_hyperhash(Y)
+        assert Y.gb_obj[0] == gb.core.NULL
+        assert C.ss.unpack_hyperhash() is not None  # May or may not be computed
 
 
 def test_to_dicts_from_dicts(A):
@@ -4090,6 +4456,17 @@ def test_to_dicts_from_dicts(A):
     expected = Matrix.from_coo([1, 1, 4, 8], [0, 5, 2, 10], [1, 2, 3, 4])
     assert expected.isequal(D)
     assert D.to_dicts() == d
+
+
+@pytest.mark.parametrize("shape", [(3, 2), (0, 0)])
+@pytest.mark.parametrize("order", ["rowwise", "columnwise"])
+def test_to_dicts_of_a_matrix_with_no_entries(shape, order):
+    # The compressed indptr of a Matrix with no entries is [0]. Regression:
+    # sliding_window_view(indptr, 2) refused it with a ValueError.
+    A = Matrix(int, *shape)
+    assert A.to_dicts(order) == {}
+    assert A.T.to_dicts(order) == {}
+    assert Matrix.from_dicts({}, nrows=shape[0], ncols=shape[1]).isequal(A)
 
 
 def test_from_list_of_dicts():
@@ -4325,6 +4702,20 @@ def test_wait_chains(A):
     assert result == 47
 
 
+def test_subarray_dtypes_iso():
+    # An iso array UDT exports its one value with a leading axis of length 1, which the
+    # to_* methods broadcast
+    A = Matrix("INT64[4]", nrows=2, ncols=3)
+    A[:, :] = [0, 1, 2, 3]
+    if suitesparse:
+        assert A.ss.is_iso
+    expected = np.broadcast_to([0, 1, 2, 3], (6, 4))
+    np.testing.assert_array_equal(A.to_dense(), expected.reshape(2, 3, 4))
+    for method in ["coo", "csr", "csc", "dcsr", "dcsc"]:
+        np.testing.assert_array_equal(getattr(A, f"to_{method}")()[-1], expected)
+    assert A.to_dicts() == {i: {j: [0, 1, 2, 3] for j in range(3)} for i in range(2)}
+
+
 @pytest.mark.skipif("not supports_udfs")
 def test_subarray_dtypes():
     a = np.arange(3 * 4, dtype=np.int64).reshape(3, 4)
@@ -4364,6 +4755,345 @@ def test_subarray_dtypes():
         assert Full1.isequal(Full2, check_dtype=True)
 
 
+def _udt_entries(M):
+    rows, cols, values = M.to_coo()
+    order = np.lexsort((cols, rows))
+    return rows[order], cols[order], values[order]
+
+
+def _assert_same_udt_entries(A, B):
+    # isequal needs Numba for a UDT, so compare the entries with numpy
+    assert B.dtype == A.dtype
+    assert B.shape == A.shape
+    for a, b in zip(_udt_entries(A), _udt_entries(B), strict=True):
+        np.testing.assert_array_equal(b, a)
+
+
+@pytest.mark.skipif("not suitesparse")
+@pytest.mark.parametrize("shape", [(4,), (2, 2)])
+def test_subarray_dtype_ss_column_order(shape):
+    # values[i, j] is the element at (i, j) in every dense format, exported and
+    # imported. Column order with the element's own axes slowest would scramble the
+    # numbers both ways, and an unpack then pack round trip alone would hide it, since
+    # the two scrambles cancel.
+    expected = np.arange(2 * 3 * 4, dtype=np.int64).reshape(2, 3, *shape)
+    A = Matrix.from_dense(expected)
+    assert A.dtype.np_type.shape == shape
+    bitmap = np.ones((2, 3), dtype=bool)
+    for fmt in ["fullr", "fullc", "bitmapr", "bitmapc"]:
+        info = A.ss.export(fmt)
+        np.testing.assert_array_equal(info["values"], expected)
+        _assert_same_udt_entries(A, Matrix.ss.import_any(**info))
+        kwargs = {"bitmap": bitmap} if fmt.startswith("bitmap") else {}
+        import_ = getattr(Matrix.ss, f"import_{fmt}")
+        for values in [expected, np.asfortranarray(expected), expected.tolist()]:
+            _assert_same_udt_entries(A, import_(values=values, **kwargs))
+            B = import_(values=values, dtype=A.dtype, **kwargs)
+            _assert_same_udt_entries(A, B)
+        values = expected.copy()
+        kwargs = {key: val.copy() for key, val in kwargs.items()}  # may be taken
+        B = import_(values=values, take_ownership=True, **kwargs)
+        _assert_same_udt_entries(A, B)
+        if fmt.endswith("c"):
+            # Never taken: the entries must be swapped into a copy
+            assert values.flags.owndata
+            assert values.flags.writeable
+        B = A.dup()
+        getattr(B.ss, f"pack_{fmt}")(**B.ss.unpack(fmt))
+        _assert_same_udt_entries(A, B)
+    # Numbers given flat, in column order, still import as they are
+    flat = expected.swapaxes(0, 1).ravel()
+    B = Matrix.ss.import_fullc(values=flat, nrows=2, ncols=3, dtype=A.dtype)
+    _assert_same_udt_entries(A, B)
+    raw = A.ss.export("fullc", raw=True)  # may have spare values after the six
+    np.testing.assert_array_equal(raw["values"][:6].ravel(), flat)
+    # A list of elements in column order, as ``raw=True`` exports them, imports as it is
+    for fmt in ["fullc", "bitmapc"]:
+        info = A.ss.export(fmt, raw=True)
+        assert info["values"].shape[1:] == shape
+        _assert_same_udt_entries(A, Matrix.ss.import_any(**info))
+        B = A.dup()
+        B.ss.pack_any(**B.ss.unpack(fmt, raw=True))
+        _assert_same_udt_entries(A, B)
+        kwargs = {"bitmap": np.ones(6, dtype=bool)} if fmt == "bitmapc" else {}
+        values = expected.swapaxes(0, 1).reshape(6, *shape)
+        B = getattr(Matrix.ss, f"import_{fmt}")(
+            values=values, nrows=2, ncols=3, dtype=A.dtype, take_ownership=True, **kwargs
+        )
+        _assert_same_udt_entries(A, B)
+        assert not values.flags.owndata  # taken, as it is
+        # Element axes that fit neither layout are refused, not read as a list of elements
+        # (which would put [8, 9, 10, 11] at (0, 1) for values of shape (2, 3, 4) as
+        # INT64[2, 2])
+        bad = expected.reshape(2, 3, 4) if len(shape) > 1 else expected.reshape(2, 12)
+        kwargs = {"bitmap": np.ones((2, 3), dtype=bool)} if fmt == "bitmapc" else {}
+        with pytest.raises(ValueError, match=r"in column order must have shape \(nrows, ncols"):
+            getattr(Matrix.ss, f"import_{fmt}")(
+                values=bad, nrows=2, ncols=3, dtype=A.dtype, **kwargs
+            )
+        # An iso value given as one element (in Fortran order, INT64[2, 2] reads transposed)
+        B = getattr(Matrix.ss, f"import_{fmt}")(
+            values=expected[0, 1], nrows=2, ncols=3, dtype=A.dtype, is_iso=True, **kwargs
+        )
+        np.testing.assert_array_equal(B.to_dense(), np.broadcast_to(expected[0, 1], (2, 3, *shape)))
+    # Elements missing from a bitmap are left out
+    del A[0, 1]
+    info = A.ss.export("bitmapc")
+    mask = info["bitmap"]
+    assert mask.sum() == A.nvals == 5
+    np.testing.assert_array_equal(info["values"][mask], expected[mask])
+    _assert_same_udt_entries(A, Matrix.ss.import_any(**info))
+
+
+@pytest.mark.skipif("not suitesparse")
+def test_subarray_dtype_ss_export_spare_values():
+    # A dense export of an array UDT whose buffer has more values than entries keeps the
+    # first nrows * ncols. Regression: it raised ValueError, and unpack left the Matrix
+    # empty. A full Matrix resized smaller keeps its larger buffer, in either layout.
+    big = np.arange(3 * 3 * 4, dtype=np.int64).reshape(3, 3, 4)
+    for layout, nrows, ncols in [("by_row", 2, 3), ("by_col", 3, 2)]:
+        expected = big[:nrows, :ncols]
+
+        def resized(layout=layout, nrows=nrows, ncols=ncols):
+            A = Matrix.from_dense(big)
+            A.ss.config["format"] = layout
+            A.resize(nrows, ncols)
+            return A
+
+        for fmt in ["fullr", "fullc", "bitmapr", "bitmapc"]:
+            A = resized()
+            np.testing.assert_array_equal(A.to_dense(), expected)
+            info = A.ss.unpack(fmt)
+            np.testing.assert_array_equal(info["values"], expected)
+            getattr(A.ss, f"pack_{fmt}")(**info)
+            np.testing.assert_array_equal(A.to_dense(), expected)
+            info = resized().ss.export(fmt, give_ownership=True)
+            np.testing.assert_array_equal(info["values"], expected)
+            np.testing.assert_array_equal(Matrix.ss.import_any(**info).to_dense(), expected)
+
+
+@pytest.mark.skipif("not suitesparse")
+def test_subarray_dtype_ss_row_order_round_trip_takes_the_buffer():
+    # Unpacked in row order from a buffer of exactly its size, an array UDT's values own
+    # that buffer, so packing them back with take_ownership=True hands it over without a
+    # copy
+    expected = np.arange(2 * 4 * 4, dtype=np.int64).reshape(2, 4, 4)
+    for fmt in ["fullr", "bitmapr"]:
+        A = Matrix.from_dense(expected)
+        info = A.ss.unpack(fmt)
+        values = info["values"]
+        assert values.flags.owndata
+        getattr(A.ss, f"pack_{fmt}")(take_ownership=True, **info)
+        assert not values.flags.owndata
+        np.testing.assert_array_equal(A.to_dense(), expected)
+
+
+@pytest.mark.skipif("not suitesparse")
+def test_ss_import_copies_array_likes():
+    # Without take_ownership=True, GraphBLAS gets a copy of the array that __array__
+    # returns, since the object may keep that array
+    class Holder:
+        def __init__(self, array):
+            self.array = array
+
+        def __array__(self, dtype=None, copy=None):
+            return self.array.copy() if copy else self.array
+
+    expected = np.arange(6.0).reshape(2, 3)
+    for fmt in ["fullr", "fullc", "bitmapr", "bitmapc"]:
+        values = expected.flatten() if fmt.endswith("r") else expected.T.flatten()
+        kwargs = {"bitmap": np.ones((2, 3), dtype=bool)} if fmt.startswith("bitmap") else {}
+        A = getattr(Matrix.ss, f"import_{fmt}")(values=Holder(values), nrows=2, ncols=3, **kwargs)
+        assert values.flags.owndata
+        values[:] = -1  # must not change A
+        np.testing.assert_array_equal(A.to_dense(), expected)
+
+
+@pytest.mark.skipif("not suitesparse")
+def test_ss_import_column_order_copies_once():
+    # Without take_ownership=True, fullc and bitmapc imports copy the values once and
+    # never hand over the caller's array. Values converted to Fortran order or to
+    # another dtype are already a new array, so GraphBLAS takes that one. An empty
+    # array is copied too, not taken, which would leave the caller's array read-only.
+    expected = np.arange(512 * 512, dtype=np.float64).reshape(512, 512)
+    for fmt in ["fullc", "bitmapc"]:
+        import_ = getattr(Matrix.ss, f"import_{fmt}")
+        bitmap = {"bitmap": np.ones(expected.shape, dtype=bool)} if fmt == "bitmapc" else {}
+        import_(values=expected, **bitmap)  # warm up outside the measurement
+        for values, dtype in [
+            (expected.copy(), None),  # C order, converted to Fortran order
+            (np.asfortranarray(expected, dtype=np.int64), "FP64"),  # converted to FP64
+            (np.asfortranarray(expected), None),  # copied as it is
+        ]:
+            started = not tracemalloc.is_tracing()
+            if started:  # pragma: no branch (safety)
+                tracemalloc.start()
+            try:
+                tracemalloc.reset_peak()
+                before = tracemalloc.get_traced_memory()[0]
+                A = import_(values=values, dtype=dtype, **bitmap)
+                peak = tracemalloc.get_traced_memory()[1] - before
+            finally:
+                if started:  # pragma: no branch (safety)
+                    tracemalloc.stop()
+            # One copy of the values, plus one of the bitmap (an eighth of their size)
+            assert peak < 1.5 * expected.nbytes
+            assert values.flags.owndata
+            values[...] = -1  # must not change A
+            assert_array_equal(A.to_dense(), expected)
+        for shape in [(0, 3), (3, 0)]:
+            values = np.empty(shape)
+            bitmap = {"bitmap": np.zeros(shape, dtype=bool)} if fmt == "bitmapc" else {}
+            assert import_(values=values, **bitmap).shape == shape
+            assert values.flags.owndata
+            assert values.flags.writeable
+
+
+# Without SuiteSparse, building a UDT uses dup_op=binary.any, which needs Numba.
+@pytest.mark.skipif("not suitesparse and not supports_udfs")
+def test_subarray_dtype_values_shape():
+    # Each of these has one entry per index but not two numbers per entry. Regression:
+    # building from too few numbers read past the end of the array. (The dtype's name is
+    # whichever another test gave this anonymous dtype.)
+    match = r"values must have shape \(2, 2\) for dtype \S+, not \(2,"
+    for values in [np.ones(2), [1.0, 2.0], np.ones((2, 1)), np.arange(6.0).reshape(2, 3)]:
+        with pytest.raises(ValueError, match=match):
+            Matrix.from_coo([0, 1], [0, 1], values, "FP64[2]")
+        A = Matrix("FP64[2]", 2, 2)
+        with pytest.raises(ValueError, match=match):
+            A.build([0, 1], [0, 1], values)
+        with pytest.raises(ValueError, match=match):
+            Matrix.from_csr([0, 1, 2], [0, 1], values, "FP64[2]")
+        with pytest.raises(ValueError, match=match):
+            Matrix.from_csc([0, 1, 2], [0, 1], values, "FP64[2]")
+    with pytest.raises(ValueError, match=r"shape \(2, 2, 2\) for dtype \S+, not \(2, 2, 1\)"):
+        Matrix.from_dense(np.ones((2, 2, 1)), dtype="FP64[2]")
+    # A scalar fills whole elements
+    expected = [[1.5, 1.5]] * 2
+    A = Matrix.from_coo([0, 1], [0, 1], 1.5, "FP64[2]")
+    assert A.to_coo()[2].tolist() == expected
+    A = Matrix.from_csr([0, 1, 2], [0, 1], 1.5, "FP64[2]")
+    assert A.to_coo()[2].tolist() == expected
+    # from_dcsr and from_dcsc too, on both backends. Regression: on SuiteSparse they
+    # raised "values must have 1 or more elements ... not 0".
+    A = Matrix.from_dcsr([0, 1], [0, 1, 2], [0, 1], 1.5, "FP64[2]")
+    assert A.to_coo()[2].tolist() == expected
+    A = Matrix.from_dcsc([0, 1], [0, 1, 2], [0, 1], 1.5, "FP64[2]")
+    assert A.to_coo()[2].tolist() == expected
+    # The lengths compared are numbers of elements, not of numbers (which would be 6)
+    with pytest.raises(ValueError, match="lengths must match: 2, 2, 3$"):
+        Matrix.from_coo([0, 1], [0, 1], np.ones((3, 2)), "FP64[2]")
+
+
+@pytest.mark.skipif("not suitesparse")
+def test_ss_import_coo_with_empty_rows_and_columns():
+    # Regression: an empty row in the middle moved entries to another row, and an empty
+    # last row lost every entry.
+    def entries(M):
+        return sorted(zip(*(x.tolist() for x in M.to_coo()), strict=True))
+
+    cases = [
+        ([0, 2], [1, 0], 3, 2),  # row 1, in the middle
+        ([0, 0], [0, 1], 3, 2),  # rows 1 and 2, at the end
+        ([2, 2], [0, 1], 3, 2),  # rows 0 and 1, at the start
+        ([1, 3], [2, 2], 5, 4),  # rows and columns empty at the start, middle and end
+        ([], [], 3, 2),  # no entries
+    ]
+    for rows, cols, nrows, ncols in cases:
+        A = Matrix.from_coo(rows, cols, np.arange(1.0, len(rows) + 1), nrows=nrows, ncols=ncols)
+        for M in [A, A.T.new()]:
+            for info in [M.ss.export("coor"), M.ss.export("cooc"), M.ss.export("coo", sort=True)]:
+                B = Matrix.ss.import_any(**info)
+                assert B.shape == M.shape
+                assert entries(B) == entries(M), (rows, cols, info["format"])
+    # Lists work, and an index beyond the shape is refused before indptr is written
+    B = Matrix.ss.import_coor(rows=[0, 2], cols=[1, 0], values=[1.0, 2.0], nrows=3, ncols=2)
+    assert B.to_coo()[0].tolist() == [0, 2]
+    with pytest.raises(IndexOutOfBound, match="rows must be less than nrows, 3; got 3"):
+        Matrix.ss.import_coor(rows=[0, 3], cols=[0, 0], values=[1.0, 2.0], nrows=3, ncols=1)
+    with pytest.raises(IndexOutOfBound, match="cols must be less than ncols, 2; got 5"):
+        Matrix.ss.import_cooc(rows=[0, 0], cols=[1, 5], values=[1.0, 2.0], nrows=1, ncols=2)
+    # 2-D indices are a flat buffer, as in from_coo. Regression: they read past the end
+    # (or crashed).
+    rows = np.array([[0, 1], [1, 2]], np.uint64)
+    B = Matrix.ss.import_coor(rows=rows, cols=[0, 0, 1, 1], values=[1, 2, 3, 4], nrows=3, ncols=2)
+    assert entries(B) == entries(Matrix.from_coo(rows.ravel(), [0, 0, 1, 1], [1, 2, 3, 4]))
+    cols = np.array([[0], [0], [1]], np.uint64)
+    B = Matrix.ss.import_cooc(rows=[0, 2, 1], cols=cols, values=[1, 2, 3], nrows=3, ncols=2)
+    assert entries(B) == entries(Matrix.from_coo([0, 2, 1], cols.ravel(), [1, 2, 3]))
+
+
+@pytest.mark.skipif("not suitesparse")
+def test_ss_import_values_size():
+    # GraphBLAS before 10.5.2 compares the byte size of imported values with the number
+    # of entries, not the bytes they need, so it would read past the end of each of these
+    match = "have 3 or more elements of dtype FP64, not 1"
+    with pytest.raises(ValueError, match=match):
+        Matrix.ss.import_csr(
+            nrows=2, ncols=2, indptr=[0, 1, 3], col_indices=[0, 0, 1], values=np.ones(1)
+        )
+    A = Matrix(float, 2, 2)
+    with pytest.raises(ValueError, match=match):
+        A.ss.pack_csc(indptr=[0, 1, 3], row_indices=[0, 0, 1], values=np.ones(1))
+    with pytest.raises(ValueError, match=match):
+        Matrix.ss.import_hypercsr(
+            nrows=3, ncols=3, rows=[0, 2], indptr=[0, 1, 3], col_indices=[0, 0, 1], values=[1.0]
+        )
+    with pytest.raises(ValueError, match="have 4 or more elements of dtype FP64, not 3"):
+        Matrix.ss.import_fullr(values=np.ones(3), nrows=2, ncols=2)
+    with pytest.raises(ValueError, match="have 4 or more elements of dtype FP64, not 2"):
+        Matrix.ss.import_bitmapc(bitmap=np.ones((2, 2), bool), values=np.ones(2), nrows=2, ncols=2)
+    # The dtype's name is whichever another test gave this anonymous dtype
+    match = r"have 2 or more elements of dtype \S+, not 1"
+    with pytest.raises(ValueError, match=match):
+        Matrix.ss.import_hypercsc(
+            nrows=3,
+            ncols=3,
+            cols=[0, 2],
+            indptr=[0, 1, 2],
+            row_indices=[0, 1],
+            values=np.ones(2),
+            dtype="FP64[2]",
+        )
+    with pytest.raises(ValueError, match=match):
+        Matrix.from_dcsr([0, 1], [0, 1, 2], [0, 1], np.ones(2), "FP64[2]")
+    with pytest.raises(ValueError, match=r"have 4 or more elements of dtype \S+, not 3"):
+        Matrix.ss.import_fullc(values=np.ones((3, 2)), nrows=2, ncols=2, dtype="FP64[2]")
+    match = r"values of \S+ in column order must have shape \(nrows, ncols, 2\) for an element"
+    with pytest.raises(ValueError, match=match):
+        Matrix.ss.import_fullc(values=np.ones((2, 2, 1)), dtype="FP64[2]")
+    # A scalar is not a whole element of an array UDT
+    with pytest.raises(ValueError, match=r"a scalar does not fill one element of dtype \S+, of"):
+        Matrix.ss.import_fullr(values=1.5, nrows=2, ncols=2, dtype="FP64[2]", is_iso=True)
+    # A scalar that is one whole element, where more are needed, is too few values
+    with pytest.raises(ValueError, match=r"have 4 or more elements of dtype FP64, not 1"):
+        Matrix.ss.import_fullr(values=1.5, nrows=2, ncols=2)
+    # More entries than indices is an indptr problem. Regression: it was reported as too
+    # few values.
+    match = "index pointers give 4611686018427387904 entries, more than the number of indices, 1"
+    with pytest.raises(ValueError, match=match):
+        Matrix.ss.import_csr(nrows=1, ncols=3, indptr=[0, 2**62], col_indices=[0], values=[1.0])
+    with pytest.raises(ValueError, match="index pointers give 3 entries, more than the number"):
+        Matrix.ss.import_hypercsc(
+            nrows=3, ncols=3, cols=[0, 2], indptr=[0, 1, 3], row_indices=[0, 1], values=[1.0]
+        )
+    # One element is enough for iso
+    A = Matrix.ss.import_fullr(values=[7.0], nrows=2, ncols=2, is_iso=True)
+    assert A.ss.is_iso
+    assert A.to_coo()[2].tolist() == [7.0] * 4
+    A = Matrix.ss.import_csr(
+        nrows=2,
+        ncols=2,
+        indptr=[0, 1, 2],
+        col_indices=[0, 1],
+        values=[1.0, 2.0],
+        dtype="FP64[2]",
+        is_iso=True,
+    )
+    assert A.ss.is_iso
+    assert A.to_coo()[2].tolist() == [[1.0, 2.0]] * 2
+
+
 def test_power(A):
     expected = A.dup()
     for i in range(1, 50):
@@ -4382,17 +5112,377 @@ def test_power(A):
         result = A.power(i, semiring.min_plus).new()
         assert result.isequal(expected)
         expected << semiring.min_plus(A @ expected)
+    # n == 0
+    result = A.power(0).new()
+    expected = Vector.from_scalar(1, A.nrows, A.dtype).diag()
+    assert result.isequal(expected)
+    result = A.power(0, semiring.plus_min).new()
+    identity = semiring.plus_min[A.dtype].binaryop.monoid.identity
+    assert identity != 1
+    expected = Vector.from_scalar(identity, A.nrows, A.dtype).diag()
+    assert result.isequal(expected)
     # Exceptional
-    with pytest.raises(TypeError, match="must be a positive integer"):
+    with pytest.raises(TypeError, match="must be a nonnegative integer"):
         A.power(1.5)
-    with pytest.raises(ValueError, match="must be a positive integer"):
+    with pytest.raises(ValueError, match="must be a nonnegative integer"):
         A.power(-1)
-    with pytest.raises(ValueError, match="must be a positive integer"):
-        # Not implemented yet... could create identity matrix
-        A.power(0)
+    with pytest.raises(ValueError, match="binaryop must be associated with a monoid"):
+        A.power(0, semiring.min_first)
     B = A[:2, :3].new()
     with pytest.raises(DimensionMismatch):
         B.power(2)
+
+
+def test_setdiag():
+    A = Matrix(int, 2, 3)
+    A.setdiag(1)
+    expected = Matrix(int, 2, 3)
+    expected[0, 0] = 1
+    expected[1, 1] = 1
+    assert A.isequal(expected)
+    A.setdiag(Scalar.from_value(2), 2)
+    expected[0, 2] = 2
+    assert A.isequal(expected)
+    A.setdiag(3, k=-1)
+    expected[1, 0] = 3
+    assert A.isequal(expected)
+    # List (or array) is treated as dense
+    A.setdiag([10, 20], 1)
+    expected[0, 1] = 10
+    expected[1, 2] = 20
+    assert A.isequal(expected)
+    # Size 0 diagonals, which does not set anything.
+    # This could be valid (esp. given a size 0 vector), but let's raise for now.
+    with pytest.raises(IndexError, match="diagonal is out of range"):
+        A.setdiag(-1, 3)
+    with pytest.raises(IndexError, match="diagonal is out of range"):
+        A.setdiag(-1, -2)
+    with pytest.raises(IndexError, match="diagonal is out of range"):
+        A.setdiag([], 3)
+    with pytest.raises(IndexError, match="diagonal is out of range"):
+        A.setdiag(Vector(int, 0), -2)
+    # Now we're definitely out of bounds
+    with pytest.raises(IndexError, match="diagonal is out of range"):
+        A.setdiag(-1, 4)
+    with pytest.raises(IndexError, match="diagonal is out of range"):
+        A.setdiag(-1, -3)
+    with pytest.raises(TypeError, match="k must be an integer"):
+        A.setdiag(-1, 0.5)
+    with pytest.raises(TypeError, match="Bad type for argument `values` in Matrix.setdiag"):
+        A.setdiag(object())
+    with pytest.raises(DimensionMismatch, match="Dimensions not compatible"):
+        A.setdiag([10, 20, 30], 1)
+    with pytest.raises(DimensionMismatch, match="Dimensions not compatible"):
+        A.setdiag([10], 1)
+
+    # Special care for dimensions of length 0
+    A = Matrix(int, 0, 2, name="A")
+    A.setdiag(0, 0)
+    A.setdiag(0, 1)
+    A.setdiag([], 0)
+    A.setdiag([], 1)
+    with pytest.raises(IndexError, match="diagonal is out of range"):
+        A.setdiag(0, -1)
+    with pytest.raises(IndexError, match="diagonal is out of range"):
+        A.setdiag([], -1)
+    A = Matrix(int, 2, 0, name="A")
+    A.setdiag(0, 0)
+    A.setdiag(0, -1)
+    A.setdiag([], 0)
+    A.setdiag([], -1)
+    with pytest.raises(IndexError, match="diagonal is out of range"):
+        A.setdiag(0, 1)
+    with pytest.raises(IndexError, match="diagonal is out of range"):
+        A.setdiag([], 1)
+    A = Matrix(int, 0, 0, name="A")
+    A.setdiag(0, 0)
+    A.setdiag([], 0)
+    with pytest.raises(IndexError, match="diagonal is out of range"):
+        A.setdiag(0, 1)
+    with pytest.raises(IndexError, match="diagonal is out of range"):
+        A.setdiag([], 1)
+    with pytest.raises(IndexError, match="diagonal is out of range"):
+        A.setdiag(0, -1)
+    with pytest.raises(IndexError, match="diagonal is out of range"):
+        A.setdiag([], -1)
+
+    A = Matrix(int, 2, 2, name="A")
+    expected = Matrix(int, 2, 2, name="expected")
+    v = Vector(int, 2, name="v")
+    Vector(int, 2)
+    v[0] = 1
+    A.setdiag(v)
+    expected[0, 0] = 1
+    assert A.isequal(expected)
+    A.setdiag(v, accum=binary.plus)
+    expected[0, 0] = 2
+    assert A.isequal(expected)
+    A.setdiag(10, mask=v.S)
+    expected[0, 0] = 10
+    assert A.isequal(expected)
+    A.setdiag(10, mask=v.S, accum="+")
+    expected[0, 0] = 20
+    assert A.isequal(expected)
+    # Allow mask to be a matrix
+    A.setdiag(10, mask=A.S, accum="+")
+    expected[0, 0] = 30
+    assert A.isequal(expected)
+    # Test how to clear or not clear missing elements
+    A.clear()
+    A.setdiag(99)
+    A.setdiag(v)
+    expected[0, 0] = 1
+    assert A.isequal(expected)
+    A.setdiag(99)
+    A.setdiag(v, accum="second")
+    expected[1, 1] = 99
+    assert A.isequal(expected)
+    A.setdiag(99)
+    A.setdiag(v, mask=v.S)
+    assert A.isequal(expected)
+
+    # We handle complemented masks!
+    A.clear()
+    expected.clear()
+    A.setdiag(42, mask=~v.S)
+    expected[1, 1] = 42
+    assert A.isequal(expected)
+    A.setdiag(7, mask=~A.V)
+    expected[0, 0] = 7
+    assert A.isequal(expected)
+
+    with pytest.raises(DimensionMismatch, match="Matrix mask in setdiag is the wrong "):
+        A.setdiag(9, mask=Matrix(int, 3, 3).S)
+    with pytest.raises(DimensionMismatch, match="Vector mask in setdiag is the wrong "):
+        A.setdiag(10, mask=Vector(int, 3).S)
+
+    A.clear()
+    A.resize(2, 3)
+    expected.clear()
+    expected.resize(2, 3)
+    A.setdiag(30, mask=v.S)
+    expected[0, 0] = 30
+    assert A.isequal(expected)
+
+
+def test_constructor_rejects_arraylike_first_arg():
+    # The first positional argument is the dtype, so data passed there raises a
+    # TypeError that points to the from_* constructors, not "Unknown dtype".
+    with pytest.raises(TypeError, match="Matrix.*dtype.*from_coo.*from_dense"):
+        Matrix([[1, 2], [3, 4]])
+    with pytest.raises(TypeError, match="Matrix.*expects a dtype"):
+        Matrix(np.zeros((2, 2)))
+    # A dtype first works, including a list or tuple dtype spec
+    assert Matrix(int, 2, 2).dtype == dtypes.INT64
+    assert Matrix("INT64", nrows=2, ncols=2).dtype == dtypes.INT64
+    assert Matrix([("x", "i8"), ("y", "f8")], nrows=2, ncols=2).dtype._is_udt
+    assert Matrix((np.int32, (2, 2)), nrows=2, ncols=2).dtype._is_udt
+    # A bad dtype that is not array-like raises ValueError
+    with pytest.raises(ValueError, match="Unknown dtype"):
+        Matrix("not_a_dtype", nrows=2, ncols=2)
+
+
+def test_wrong_kind_mask_on_matrix_raises():
+    # A Vector mask on a Matrix output raises TypeError, as a Matrix mask on a Vector
+    # output does. Regression: it leaked a raw cffi error ("initializer for ctype
+    # 'struct GB_Matrix_opaque'").
+    A = Matrix(int, 3, 3)
+    A[0, 0] = 1
+    v = Vector(int, 3)
+    v[0] = 1
+    # update path (full-matrix op with a Vector mask)
+    C = Matrix(int, 3, 3)
+    with pytest.raises(TypeError, match="Mask object must be type Matrix"):
+        C(mask=v.S) << A.ewise_mult(A)
+    # extract path
+    with pytest.raises(TypeError, match="Mask object must be type Matrix"):
+        A[:, :].new(mask=v.S)
+    # A Matrix mask on a Matrix output works
+    C = Matrix(int, 3, 3)
+    C(mask=A.S) << A.ewise_mult(A)
+    assert C.nvals == A.nvals
+    # A Vector input_mask on a Matrix extract works
+    m = Vector(bool, 3)
+    m[0] = True
+    m[2] = True
+    assert A[0, [0, 1, 2]].new(input_mask=m.S) is not None
+
+
+def test_wrong_kind_mask_on_dup_and_full_assign():
+    # dup and a whole-object update assign with `C(mask)[...] = A`, so they check the
+    # mask too. Regression: a Vector mask reached GrB_Matrix_assign and leaked the same
+    # raw cffi error as test_wrong_kind_mask_on_matrix_raises.
+    A = Matrix(int, 3, 3)
+    A[0, 0] = 1
+    v = Vector(bool, 3)
+    v[0] = True
+    v[1] = True
+    err = "Unable to use Vector mask on Matrix assignment to a Matrix"
+    with pytest.raises(TypeError, match=err):
+        A.dup(mask=v.S)
+    C = Matrix(int, 3, 3)
+    with pytest.raises(TypeError, match=err):
+        C(v.S) << A
+    with pytest.raises(TypeError, match=err):
+        C(v.V) << A
+    with pytest.raises(TypeError, match=err):
+        C(~v.S) << A
+    with pytest.raises(TypeError, match=err):
+        C(v.S)[:, :] << A
+    with pytest.raises(TypeError, match=err):
+        C[:, :](v.S) << A
+    # A Matrix mask on these paths works
+    assert A.dup(mask=A.S).isequal(A)
+    C(A.S) << A
+    assert C.isequal(A)
+    # A Vector mask on a Matrix row or column assignment is valid
+    w = Vector(int, 3)
+    w[0] = 10
+    w[2] = 30
+    C = Matrix(int, 3, 3)
+    C(v.S)[0, :] << w
+    assert C.isequal(Matrix.from_coo([0], [0], [10], nrows=3, ncols=3))
+    C.clear()
+    C(v.S)[:, 0] << w
+    assert C.isequal(Matrix.from_coo([0], [0], [10], nrows=3, ncols=3))
+    C.clear()
+    C[0, :](v.S) << w
+    assert C.isequal(Matrix.from_coo([0], [0], [10], nrows=3, ncols=3))
+    C.clear()
+    C[:, 0](v.S) << w
+    assert C.isequal(Matrix.from_coo([0], [0], [10], nrows=3, ncols=3))
+
+    # The check is on the mask's ndim, not its type, so a Vector subclass's mask is
+    # caught too
+    class _VecSub(Vector):
+        pass
+
+    mv = _VecSub(bool, 3)
+    mv[0] = True
+    with pytest.raises(TypeError, match="Unable to use Vector mask"):
+        C(mv.S) << A
+
+
+def test_new_constructor_misuse_hint():
+    # `.new()` resolves expressions; it is neither a constructor nor a method of a
+    # Matrix, Vector or Scalar. On an instance, the AttributeError hints at .dup().
+    A = Matrix(int, 3, 3)
+    v = Vector(int, 3)
+    s = Scalar.from_value(5)
+    # Class-level access stays a plain AttributeError: hinting it would need
+    # a metaclass, and both metaclass choices break something (see
+    # test_abc_mixin_subclass).
+    for cls in (Matrix, Vector, Scalar):
+        with pytest.raises(AttributeError, match="has no attribute 'new'"):
+            cls.new
+    # Instance-level misuse: A.new() -> hint .dup()
+    for obj in (A, v, s):
+        with pytest.raises(AttributeError, match=r"has no attribute 'new'.*\.dup\(\)"):
+            obj.new
+    # Another missing attribute gets the plain AttributeError (no hint)
+    with pytest.raises(AttributeError, match="has no attribute 'frobnicate'"):
+        A.frobnicate
+    assert not hasattr(A, "new")
+    assert not hasattr(Matrix, "new")
+
+
+def test_abc_mixin_subclass():
+    # BaseType has no metaclass. One derived from `type` (to hint at class-level
+    # misuse) would break abc mixins with "metaclass conflict", and one derived from
+    # ABCMeta adds attributes to Matrix, which the test_expr_is_like_* tests report.
+    import collections.abc
+
+    class SizedMatrix(Matrix, collections.abc.Sized):
+        def __len__(self):
+            return self.nvals
+
+    assert issubclass(SizedMatrix, collections.abc.Sized)
+    A = SizedMatrix(int, 2, 3)
+    assert isinstance(A, collections.abc.Sized)
+    assert len(A) == 0
+    A[0, 1] = 5
+    A[1, 2] = 6
+    assert len(A) == 2
+
+
+def test_matrix_subclass_repr():
+    # The repr is a Matrix's but for the type's name. Regression: it took the
+    # TransposedMatrix branch for any type that is not exactly Matrix.
+    class SubMatrix(Matrix):
+        pass
+
+    A = SubMatrix(int, 2, 3, name="A")
+    B = Matrix(int, 2, 3, name="A")
+    A[0, 1] = B[0, 1] = 5
+
+    def words(M):
+        return [word for word in repr(M).split() if set(word) != {"-"}]
+
+    for a, b in [(A, B), (A.S, B.S), (~A.V, ~B.V)]:
+        assert words(a) == [word.replace("gb.Matrix", "gb.SubMatrix") for word in words(b)]
+        assert a._repr_html_() == b._repr_html_().replace("gb.Matrix", "gb.SubMatrix")
+    assert type(A.T) is gb.core.matrix.TransposedMatrix
+    assert repr(A.T) == repr(B.T)
+    assert A.T._repr_html_() == B.T._repr_html_()
+
+
+@pytest.mark.skipif("not suitesparse")
+def test_subclass_error_text():
+    # An error's text comes from GrB_<type name>_error, and a subclass has none of its own.
+    # Regression: it said "Unable to get the error string for type SubMatrix", asking for
+    # a bug report.
+    class SubMatrix(Matrix):
+        pass
+
+    class SubVector(Vector):
+        pass
+
+    class Context:  # a user's class that shares a GraphBLAS type's name
+        pass
+
+    class ContextVector(Context, Vector):
+        pass
+
+    for base, sub, shape in [
+        (Matrix, SubMatrix, (2, 3)),
+        (Vector, SubVector, (3,)),
+        (Vector, ContextVector, (3,)),
+    ]:
+        texts = []
+        for cls in [base, sub]:
+            x = cls(int, *shape)
+            x.ss.export(give_ownership=True)  # leaves no GraphBLAS object, so clear fails
+            with pytest.raises(gb.exceptions.NullPointer) as exc_info:
+                x.clear()
+            texts.append(str(exc_info.value))
+        assert texts[0] == texts[1], texts
+
+
+@pytest.mark.skipif("not suitesparse")
+def test_transposed_error_text():
+    # GraphBLAS has no transposed type, so an error on A.T is reported against A.
+    # Regression: it said "Unable to get the error string for type TransposedMatrix",
+    # asking for a bug report.
+    A = Matrix(int, 2, 3)
+    A.ss.export(give_ownership=True)  # leaves no GraphBLAS object, so these calls fail
+    with pytest.raises(gb.exceptions.NullPointer) as expected:
+        A.wait()
+    for func in [A.T.wait, lambda: repr(A.T)]:
+        with pytest.raises(gb.exceptions.NullPointer) as exc_info:
+            func()
+        assert str(exc_info.value) == str(expected.value)
+
+
+def test_transpose_hint():
+    # transpose is not a method here, so the AttributeError points to the .T property
+    A = Matrix(int, 3, 3)
+    v = Vector(int, 3)
+    with pytest.raises(AttributeError, match=r"has no attribute 'transpose'.*\.T"):
+        A.transpose
+    with pytest.raises(AttributeError, match=r"has no attribute 'transpose'.*\.T"):
+        v.transpose
+    # .T still works
+    assert A.T.shape == (3, 3)
 
 
 def test_setting_orientation(A):

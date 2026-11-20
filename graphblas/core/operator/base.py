@@ -3,21 +3,21 @@ from operator import getitem
 from types import BuiltinFunctionType, ModuleType
 
 from ... import _STANDARD_OPERATOR_NAMES, backend, op
-from ...dtypes import BOOL, INT8, UINT64, _supports_complex, lookup_dtype
-from .. import _has_numba, _supports_udfs, lib
+from ...dtypes import BOOL, UINT64, _supports_complex, lookup_dtype
+from ...exceptions import UdfParseError
+from .. import _has_numba, _supports_udfs, ffi, lib
 from ..expr import InfixExprBase
 from ..utils import output_type
 
 if _has_numba:
-    import numba
     from numba import NumbaError
 else:
     NumbaError = TypeError
 
 UNKNOWN_OPCLASS = "UnknownOpClass"
 
-# These now live as e.g. `gb.unary.ss.positioni`
-# Deprecations such as `gb.unary.positioni` will be removed in 2023.9.0 or later.
+# SuiteSparse-specific operators. They live in the `ss` namespaces, such as
+# `gb.unary.ss.positioni`, and exist only with the "suitesparse" backend.
 _SS_OPERATORS = {
     # unary
     "erf",  # scipy.special.erf
@@ -86,11 +86,7 @@ _SS_OPERATORS = {
 
 
 def _hasop(module, name):
-    return (
-        name in module.__dict__
-        or name in module._delayed
-        or name in getattr(module, "_deprecated", ())
-    )
+    return name in module.__dict__ or name in module._delayed
 
 
 class OpPath:
@@ -111,7 +107,7 @@ def _call_op(op, left, right=None, thunk=None, **kwargs):
     if right is None and thunk is None:
         if isinstance(left, InfixExprBase):
             # op(A & B), op(A | B), op(A @ B)
-            return getattr(left.left, left.method_name)(left.right, op, **kwargs)
+            return left._call_left(f"_{left.method_name}", op, is_infix=True, **kwargs)
         if find_opclass(op)[1] == "Semiring":
             raise TypeError(
                 f"Bad type when calling {op!r}.  Got type: {type(left)}.\n"
@@ -161,69 +157,17 @@ def _call_op(op, left, right=None, thunk=None, **kwargs):
     )
 
 
-if _has_numba:
-
-    def _get_udt_wrapper(numba_func, return_type, dtype, dtype2=None, *, include_indexes=False):
-        ztype = INT8 if return_type == BOOL else return_type
-        xtype = INT8 if dtype == BOOL else dtype
-        nt = numba.types
-        wrapper_args = [nt.CPointer(ztype.numba_type), nt.CPointer(xtype.numba_type)]
-        if include_indexes:
-            wrapper_args.extend([UINT64.numba_type, UINT64.numba_type])
-        if dtype2 is not None:
-            ytype = INT8 if dtype2 == BOOL else dtype2
-            wrapper_args.append(nt.CPointer(ytype.numba_type))
-        wrapper_sig = nt.void(*wrapper_args)
-
-        zarray = xarray = yarray = BL = BR = yarg = yname = rcidx = ""
-        if return_type._is_udt:
-            if return_type.np_type.subdtype is None:
-                zarray = "    z = numba.carray(z_ptr, 1)\n"
-                zname = "z[0]"
-            else:
-                zname = "z_ptr[0]"
-                BR = "[0]"
-        else:
-            zname = "z_ptr[0]"
-            if return_type == BOOL:
-                BL = "bool("
-                BR = ")"
-
-        if dtype._is_udt:
-            if dtype.np_type.subdtype is None:
-                xarray = "    x = numba.carray(x_ptr, 1)\n"
-                xname = "x[0]"
-            else:
-                xname = "x_ptr"
-        elif dtype == BOOL:
-            xname = "bool(x_ptr[0])"
-        else:
-            xname = "x_ptr[0]"
-
-        if dtype2 is not None:
-            yarg = ", y_ptr"
-            if dtype2._is_udt:
-                if dtype2.np_type.subdtype is None:
-                    yarray = "    y = numba.carray(y_ptr, 1)\n"
-                    yname = ", y[0]"
-                else:
-                    yname = ", y_ptr"
-            elif dtype2 == BOOL:
-                yname = ", bool(y_ptr[0])"
-            else:
-                yname = ", y_ptr[0]"
-
-        if include_indexes:
-            rcidx = ", row, col"
-
-        d = {"numba": numba, "numba_func": numba_func}
-        text = (
-            f"def wrapper(z_ptr, x_ptr{rcidx}{yarg}):\n"
-            f"{zarray}{xarray}{yarray}"
-            f"    {zname} = {BL}numba_func({xname}{rcidx}{yname}){BR}\n"
-        )
-        exec(text, d)  # pylint: disable=exec-used
-        return d["wrapper"], wrapper_sig
+# The C type of each opclass's handle, for ``<C type>_new`` (``udf._finalize_udt_op``)
+# and ``<C type>_free`` (``TypedOpBase.__del__``). A SelectOp is a GrB_IndexUnaryOp.
+_GB_OBJ_C_TYPENAME = {
+    "UnaryOp": "GrB_UnaryOp",
+    "BinaryOp": "GrB_BinaryOp",
+    "IndexUnaryOp": "GrB_IndexUnaryOp",
+    "SelectOp": "GrB_IndexUnaryOp",
+    "IndexBinaryOp": "GxB_IndexBinaryOp",
+    "Monoid": "GrB_Monoid",
+    "Semiring": "GrB_Semiring",
+}
 
 
 class TypedOpBase:
@@ -235,8 +179,14 @@ class TypedOpBase:
         "gb_obj",
         "gb_name",
         "_type2",
+        "_jit_c_info",
+        "_gb_obj_owner",
         "__weakref__",
     )
+    # True for the typed ops that allocate their ``gb_obj`` (``TypedUser*Op``,
+    # ``_BoundIndexBinaryOp``), so ``__del__`` frees it. A built-in typed op points
+    # at a SuiteSparse built-in, which must never be freed.
+    _owns_gb_obj = False
 
     def __init__(self, parent, name, type_, return_type, gb_obj, gb_name, dtype2=None):
         self.parent = parent
@@ -246,13 +196,31 @@ class TypedOpBase:
         self.gb_obj = gb_obj
         self.gb_name = gb_name
         self._type2 = dtype2
+        # ``(c_name, c_definition)`` when this op has a C definition for the JIT, else None
+        self._jit_c_info = None
+        # The typed op whose ``gb_obj`` this one borrows (``SelectOp._from_indexunary``).
+        # Holding the owner, not only skipping the free, keeps the handle alive.
+        self._gb_obj_owner = None
+
+    @property
+    def jit_c_name(self):
+        """The C name SuiteSparse knows this op by, or ``None`` when it has no C definition."""
+        return self._jit_c_info[0] if self._jit_c_info is not None else None
+
+    @property
+    def jit_c_source(self):
+        """The C definition of this op that the JIT compiles, or ``None`` when it has none."""
+        return self._jit_c_info[1] if self._jit_c_info is not None else None
 
     def __repr__(self):
         classname = self.opclass.lower()
-        if classname.endswith("op"):
-            classname = classname[:-2]
+        classname = classname.removesuffix("op")
         dtype2 = "" if self._type2 is None else f", {self._type2.name}"
-        return f"{classname}.{self.name}[{self.type.name}{dtype2}]"
+        name = self.name
+        # A built-in SuiteSparse-specific op is typed by its bare name, such as "firsti"
+        if getattr(self.parent, "name", None) == f"ss.{name}":
+            name = self.parent.name
+        return f"{classname}.{name}[{self.type.name}{dtype2}]"
 
     @property
     def _carg(self):
@@ -267,6 +235,43 @@ class TypedOpBase:
             return (getitem, (self.parent, self.type))
         return (getitem, (self.parent, (self.type, self._type2)))
 
+    def __del__(self):
+        if not type(self)._owns_gb_obj:
+            return
+        # ``getattr``, in case ``__init__`` raised before the slot was set
+        if getattr(self, "_gb_obj_owner", None) is not None:
+            return
+        gb_obj = getattr(self, "gb_obj", None)
+        if gb_obj is None or lib is None or ffi is None:
+            # Interpreter shutdown can clear ``lib`` and ``ffi`` before finalizers run
+            return
+        c_type_name = _GB_OBJ_C_TYPENAME.get(self.opclass)
+        if c_type_name is None:  # pragma: no cover (defensive)
+            return
+        free_fn = getattr(lib, f"{c_type_name}_free", None)
+        if free_fn is None:
+            # No ``GxB_IndexBinaryOp_free`` before SuiteSparse 9.4, which cannot make one either
+            return
+        # ``<C type>_free`` takes a pointer to the handle
+        free_fn(ffi.new(f"{c_type_name}*", gb_obj))
+
+
+class _BinaryopJitDelegate:
+    """Mixin for typed Monoids and Semirings, whose C name and definition are their BinaryOp's.
+
+    The setter ignores the value, so ``TypedOpBase.__init__`` can set ``_jit_c_info``.
+    """
+
+    __slots__ = ()
+
+    @property
+    def _jit_c_info(self):
+        return self.binaryop._jit_c_info
+
+    @_jit_c_info.setter
+    def _jit_c_info(self, value):
+        pass
+
 
 def _deserialize_parameterized(parameterized_op, args, kwargs):
     return parameterized_op(*args, **kwargs)
@@ -276,6 +281,11 @@ class ParameterizedUdf:
     __slots__ = "name", "__call__", "_anonymous", "__weakref__"
     is_positional = False
     _custom_dtype = None
+    # The OpBase subclass this parameterizes, for ``__reduce__`` and ``_deserialize``:
+    # UnaryOp for ParameterizedUnaryOp, and so on. unary.py, binary.py, indexunary.py,
+    # select.py and indexbinary.py set it after defining that class. ParameterizedMonoid
+    # and ParameterizedSemiring pickle on their own and leave it None.
+    _op_class = None
 
     def __init__(self, name, anonymous):
         self.name = name
@@ -286,6 +296,23 @@ class ParameterizedUdf:
 
     def _call(self, *args, **kwargs):
         raise NotImplementedError
+
+    def __reduce__(self):
+        # A standard op pickles by name; any other is registered again when unpickled
+        name = f"{self._op_class._modname}.{self.name}"
+        if not self._anonymous and name in _STANDARD_OPERATOR_NAMES:
+            return name
+        return (self._deserialize, (self.name, self.func, self._anonymous, self._is_udt))
+
+    @classmethod
+    def _deserialize(cls, name, func, anonymous, is_udt=False):
+        """Register a parameterized UDF when unpickled, or return the one named ``name``."""
+        op_cls = cls._op_class
+        if anonymous:
+            return op_cls.register_anonymous(func, name, parameterized=True, is_udt=is_udt)
+        if (rv := op_cls._find(name)) is not None:
+            return rv
+        return op_cls.register_new(name, func, parameterized=True, is_udt=is_udt)
 
 
 _VARNAMES = tuple(x for x in dir(lib) if x[0] != "_")
@@ -336,15 +363,22 @@ class OpBase:
                     raise KeyError(f"{self.name} does not work with {type_}")
             else:
                 return self._typed_ops[type_]
-        if not _supports_udfs:
-            raise KeyError(f"{self.name} does not work with {type_}")
-        # This is a UDT or is able to operate on UDTs such as `first` any `any`
+        # This is a UDT or is able to operate on UDTs such as `first` and `any`
         dtype = lookup_dtype(type_)
         return self._compile_udt(dtype, dtype)
 
-    def _add(self, op):
-        self._typed_ops[op.type] = op
-        self.types[op.type] = op.return_type
+    def _add(self, op, *, is_jit=False):
+        if is_jit:
+            if hasattr(op, "type2") or hasattr(op, "thunk_type"):
+                dtypes = (op.type, op._type2)
+            else:
+                dtypes = op.type
+            self.types[dtypes] = op.return_type  # This is a different use of .types
+            self._udt_types[dtypes] = op.return_type
+            self._udt_ops[dtypes] = op
+        else:
+            self._typed_ops[op.type] = op
+            self.types[op.type] = op.return_type
 
     def __delitem__(self, type_):
         type_ = lookup_dtype(type_)
@@ -354,7 +388,7 @@ class OpBase:
     def __contains__(self, type_):
         try:
             self[type_]
-        except (TypeError, KeyError, NumbaError):
+        except (TypeError, KeyError, NumbaError, UdfParseError):
             return False
         return True
 
@@ -386,19 +420,17 @@ class OpBase:
     def _find(cls, funcname):
         rv = cls._module
         for attr in funcname.split("."):
-            if attr in getattr(rv, "_deprecated", ()):
-                rv = rv._deprecated[attr]
-            else:
-                rv = getattr(rv, attr, None)
+            rv = getattr(rv, attr, None)
             if rv is None:
                 break
         return rv
 
     @classmethod
     def _initialize(cls, include_in_ops=True):
-        """
+        """Initialize operators for this operator type.
+
         include_in_ops determines whether the operators are included in the
-        ``gb.ops`` namespace in addition to the defined module.
+        ``gb.op`` namespace in addition to the defined module.
         """
         if cls._initialized:  # pragma: no cover (safety)
             return
@@ -431,33 +463,29 @@ class OpBase:
                         else:
                             type_ = None
                         name = "_".join(splitname).lower()
+                        if name in _SS_OPERATORS:
+                            # `lib` has these GxB objects on the vanilla backend too
+                            if backend != "suitesparse":
+                                continue
+                            module = cls._module.ss
+                            op_module = op.ss
+                            fullname = f"ss.{name}"
+                        else:
+                            module = cls._module
+                            op_module = op
+                            fullname = name
                         # Create object for name unless it already exists
-                        if not _hasop(cls._module, name):
-                            if backend == "suitesparse" and name in _SS_OPERATORS:
-                                fullname = f"ss.{name}"
-                            else:
-                                fullname = name
+                        if not _hasop(module, name):
                             if cls._positional is None:
                                 obj = cls(fullname)
                             else:
                                 obj = cls(fullname, is_positional=name in cls._positional)
-                            if name in _SS_OPERATORS:
-                                if backend == "suitesparse":
-                                    setattr(cls._module.ss, name, obj)
-                                cls._module._deprecated[name] = obj
-                                if include_in_ops and not _hasop(op, name):  # pragma: no branch
-                                    op._deprecated[name] = obj
-                                    if backend == "suitesparse":
-                                        setattr(op.ss, name, obj)
-                            else:
-                                setattr(cls._module, name, obj)
-                                if include_in_ops and not _hasop(op, name):
-                                    setattr(op, name, obj)
+                            setattr(module, name, obj)
+                            if include_in_ops and not _hasop(op_module, name):
+                                setattr(op_module, name, obj)
                             _STANDARD_OPERATOR_NAMES.add(f"{cls._modname}.{fullname}")
-                        elif name in _SS_OPERATORS:
-                            obj = cls._module._deprecated[name]
                         else:
-                            obj = getattr(cls._module, name)
+                            obj = getattr(module, name)
                         gb_obj = getattr(lib, varname)
                         # Determine return type
                         if return_prefix == "BOOL":
@@ -492,6 +520,32 @@ class OpBase:
         return cls.register_new(name, *args)
 
     @classmethod
+    def _deserialize_udf(cls, name, orig_func, is_udt):
+        """Register a UDF when unpickled, or return the one already registered as ``name``."""
+        if (rv := cls._find(name)) is not None:
+            return rv
+        return cls.register_new(name, orig_func, is_udt=is_udt)
+
+    @classmethod
+    def _deserialize_anon_udf(cls, func, name, is_udt):
+        """Register an anonymous UDF when unpickled."""
+        return cls.register_anonymous(func, name, is_udt=is_udt)
+
+    def __reduce__(self):
+        """Pickle a standard op by name, and an op made from a UDF by its function.
+
+        For the op classes that have ``orig_func`` and ``_is_udt``. Monoid and Semiring
+        define their own.
+        """
+        if self._anonymous:
+            if hasattr(self.orig_func, "_parameterized_info"):
+                return (_deserialize_parameterized, self.orig_func._parameterized_info)
+            return (type(self)._deserialize_anon_udf, (self.orig_func, self.name, self._is_udt))
+        if (name := f"{self._modname}.{self.name}") in _STANDARD_OPERATOR_NAMES:
+            return name
+        return (type(self)._deserialize_udf, (self.name, self.orig_func, self._is_udt))
+
+    @classmethod
     def _check_supports_udf(cls, method_name):
         if not _supports_udfs:
             raise RuntimeError(
@@ -504,7 +558,8 @@ _builtin_to_op = {}  # Populated in .utils
 
 def find_opclass(gb_op):
     if isinstance(gb_op, OpBase):
-        opclass = type(gb_op).__name__
+        # An op can report another class: a bound IndexBinaryOp, ``ibo(theta)``, is a BinaryOp
+        opclass = getattr(gb_op, "opclass", type(gb_op).__name__)
     elif isinstance(gb_op, TypedOpBase):
         opclass = gb_op.opclass
     elif isinstance(gb_op, ParameterizedUdf):

@@ -6,7 +6,7 @@ pyyaml
 pandas
 # For I/O
 awkward
-fast_matrix_market
+# fast_matrix_market is deprecated (no longer maintained; last supported Python is 3.12)
 networkx
 scipy
 sparse
@@ -19,7 +19,6 @@ pre-commit
 # For testing
 packaging
 pytest-cov
-tomli
 # For debugging
 icecream
 ipykernel
@@ -29,5 +28,6 @@ mypy
 # For building docs
 nbsphinx
 numpydoc
-pydata-sphinx-theme
-sphinx-panels
+pydata-sphinx-theme>=0.15
+sphinx>=7
+sphinx-design

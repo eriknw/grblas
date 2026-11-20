@@ -1,30 +1,29 @@
 import itertools
 
 import numpy as np
-from suitesparse_graphblas.utils import claim_buffer, unclaim_buffer
+from suitesparse_graphblas.utils import claim_buffer
 
 import graphblas as gb
 
 from ... import binary, monoid
 from ...dtypes import _INDEX, INT64, UINT64, lookup_dtype
-from ...exceptions import _error_code_lookup, check_status, check_status_carg
+from ...exceptions import InvalidValue, _error_code_lookup, check_status, check_status_carg
 from .. import NULL, ffi, lib
 from ..base import call
-from ..dtypes import _string_to_dtype
 from ..operator import get_typed_op
-from ..scalar import Scalar, _as_scalar
 from ..utils import (
     _CArray,
+    _distinct_buffers,
     _MatrixArray,
+    check_values_size,
     ints_to_numpy_buffer,
     normalize_chunks,
     values_to_numpy_buffer,
     wrapdoc,
 )
+from ._utils import _pack_securely, _resolve_serialized_dtype, _unclaim_taken, njit
 from .config import BaseConfig
 from .descriptor import get_descriptor
-from .matrix import _concat_mn, njit
-from .prefix_scan import prefix_scan
 
 ffi_new = ffi.new
 
@@ -43,7 +42,7 @@ def head(vector, n=10, dtype=None, *, sort=False):
         dtype = vector.dtype
     else:
         dtype = lookup_dtype(dtype)
-    indices, vals = zip(*itertools.islice(vector.ss.iteritems(), n))
+    indices, vals = zip(*itertools.islice(vector.ss.iteritems(), n), strict=True)
     return np.array(indices, np.uint64), np.array(vals, dtype.np_type)
 
 
@@ -120,9 +119,18 @@ class ss:
 
     @property
     def iso_value(self):
+        """The value of every entry of an iso-valued Vector, as a Scalar.
+
+        SuiteSparse can mark a Vector with no entries as iso. It then has no value,
+        and the Scalar is empty, as for an empty reduction. Raises ValueError if
+        the Vector is not iso-valued.
+        """
         if self.is_iso:
+            parent = self._parent
+            if parent.nvals == 0:
+                return Scalar(parent.dtype, name="")
             # This may not be thread-safe if the parent is being modified in another thread
-            return Scalar.from_value(next(self.itervalues()), dtype=self._parent.dtype, name="")
+            return Scalar.from_value(next(self.itervalues()), dtype=parent.dtype, name="")
         raise ValueError("Vector is not iso-valued")
 
     @property
@@ -145,8 +153,7 @@ class ss:
         return format
 
     def build_diag(self, matrix, k=0, **opts):
-        """
-        GxB_Vector_diag.
+        """GxB_Vector_diag.
 
         Extract a diagonal from a Matrix or TransposedMatrix into a Vector.
         Existing entries in the Vector are discarded.
@@ -183,8 +190,7 @@ class ss:
         )
 
     def split(self, chunks, *, name=None, **opts):
-        """
-        GxB_Matrix_split.
+        """GxB_Matrix_split.
 
         Split a Vector into a 1D array of sub-vectors according to ``chunks``.
 
@@ -202,6 +208,7 @@ class ss:
         --------
         Vector.ss.concat
         graphblas.ss.concat
+
         """
         from ..vector import Vector
 
@@ -249,8 +256,7 @@ class ss:
         )
 
     def concat(self, tiles, **opts):
-        """
-        GxB_Matrix_concat.
+        """GxB_Matrix_concat.
 
         Concatenate a 1D list of Vector objects into the current Vector.
         Any existing values in the current Vector will be discarded.
@@ -262,13 +268,13 @@ class ss:
         --------
         Vector.ss.split
         graphblas.ss.concat
+
         """
-        tiles, m, n, is_matrix = _concat_mn(tiles, is_matrix=False)
+        tiles, m, _n, _is_matrix = _concat_mn(tiles, is_matrix=False)
         self._concat(tiles, m, opts)
 
     def build_scalar(self, indices, value):
-        """
-        GxB_Vector_build_Scalar.
+        """GxB_Vector_build_Scalar.
 
         Like ``build``, but uses a scalar for all the values.
 
@@ -276,6 +282,7 @@ class ss:
         --------
         Vector.build
         Vector.from_coo
+
         """
         indices = ints_to_numpy_buffer(indices, np.uint64, name="indices")
         scalar = _as_scalar(value, self._parent.dtype, is_cscalar=False)  # pragma: is_grbscalar
@@ -410,8 +417,7 @@ class ss:
             lib.GxB_Iterator_free(it_ptr)
 
     def export(self, format=None, *, sort=False, give_ownership=False, raw=False, **opts):
-        """
-        GxB_Vextor_export_xxx.
+        """GxB_Vextor_export_xxx.
 
         Parameters
         ----------
@@ -468,6 +474,7 @@ class ss:
 
         >>> pieces = v.ss.export()
         >>> v2 = Vector.ss.import_any(**pieces)
+
         """
         return self._export(
             format=format,
@@ -479,8 +486,7 @@ class ss:
         )
 
     def unpack(self, format=None, *, sort=False, raw=False, **opts):
-        """
-        GxB_Vector_unpack_xxx.
+        """GxB_Vector_unpack_xxx.
 
         ``unpack`` is like ``export``, except that the Vector remains valid but empty.
         ``pack_*`` methods are the opposite of ``unpack``.
@@ -506,7 +512,9 @@ class ss:
 
         size = parent._size
         if method == "export":
-            vhandle = ffi_new("GrB_Vector*", parent._carg)
+            # GraphBLAS frees the Vector as it hands the arrays over, and sets this
+            # handle to NULL, so an error after that cannot leave it dangling
+            vhandle = parent.gb_obj
             type_ = ffi_new("GrB_Type*")
             size_ = ffi_new("GrB_Index*")
             args = (type_, size_)
@@ -597,6 +605,12 @@ class ss:
             if raw:
                 rv["size"] = size
         elif format == "full":
+            if parent._nvals != size:
+                # SuiteSparse refuses with GrB_INVALID_VALUE and no message.
+                raise InvalidValue(
+                    f"Vector with {parent._nvals} of {size} entries is not full, "
+                    f"so it cannot {method} to format 'full'"
+                )
             check_status(
                 getattr(lib, f"GxB_Vector_{method}_Full")(
                     vhandle,
@@ -627,8 +641,6 @@ class ss:
             format=format,
             values=values,
         )
-        if method == "export":
-            parent.gb_obj[0] = NULL
         if parent.dtype._is_udt:
             rv["dtype"] = parent.dtype
         return rv
@@ -655,8 +667,7 @@ class ss:
         nvals=None,  # optional
         **opts,
     ):
-        """
-        GxB_Vector_import_xxx.
+        """GxB_Vector_import_xxx.
 
         Dispatch to appropriate import method inferred from inputs.
         See the other import functions and ``Vector.ss.export`` for details.
@@ -679,6 +690,7 @@ class ss:
 
         >>> pieces = v.ss.export()
         >>> v2 = Vector.ss.import_any(**pieces)
+
         """
         return cls._import_any(
             values=values,
@@ -722,8 +734,7 @@ class ss:
         name=None,
         **opts,
     ):
-        """
-        GxB_Vector_pack_xxx.
+        """GxB_Vector_pack_xxx.
 
         ``pack_any`` is like ``import_any`` except it "packs" data into an
         existing Vector.  This is the opposite of ``unpack()``
@@ -844,8 +855,7 @@ class ss:
         name=None,
         **opts,
     ):
-        """
-        GxB_Vector_import_CSC.
+        """GxB_Vector_import_CSC.
 
         Create a new Vector from sparse input.
 
@@ -868,12 +878,17 @@ class ss:
             memory buffers to GraphBLAS, the arrays must:
                 - be C contiguous
                 - have the correct dtype (uint64 for indices)
-                - own its own data
+                - own its own data, allocated by GraphBLAS (arrays from ``export``,
+                  ``unpack`` and ``suitesparse_graphblas.utils.empty``) or by NumPy's
+                  default allocator (unless suitesparse-graphblas was initialized
+                  with ``memory_manager="c"``)
                 - be writeable
-            If all of these conditions are not met, then the data will be
+            If any of these conditions is not met, then the data will be
             copied and the original array will be unmodified.  If zero copy
             to GraphBLAS is successful, then the array will be modified to be
             read-only and will no longer own the data.
+            With ``secure_import=True`` the data is always copied, so the
+            arrays stay valid if the check fails.
         dtype : dtype, optional
             dtype of the new Vector.
             If not specified, this will be inferred from ``values``.
@@ -886,6 +901,7 @@ class ss:
         Returns
         -------
         Vector
+
         """
         return cls._import_sparse(
             size=size,
@@ -920,8 +936,7 @@ class ss:
         name=None,
         **opts,
     ):
-        """
-        GxB_Vector_pack_CSC.
+        """GxB_Vector_pack_CSC.
 
         ``pack_sparse`` is like ``import_sparse`` except it "packs" data into an
         existing Vector.  This is the opposite of ``unpack("sparse")``
@@ -963,15 +978,27 @@ class ss:
     ):
         if format is not None and format.lower() != "sparse":
             raise ValueError(f"Invalid format: {format!r}.  Must be None or 'sparse'.")
-        copy = not take_ownership
+        if method == "pack" and secure_import:
+            return _pack_securely(
+                cls._import_sparse,
+                vector,
+                "sparse",
+                opts,
+                indices=indices,
+                values=values,
+                nvals=nvals,
+                is_iso=is_iso,
+                sorted_index=sorted_index,
+                take_ownership=take_ownership,
+            )
+        copy = not take_ownership or secure_import
         indices = ints_to_numpy_buffer(indices, np.uint64, copy=copy, ownable=True, name="indices")
         if method == "pack":
             dtype = vector.dtype
         values, dtype = values_to_numpy_buffer(
             values, dtype, copy=copy, ownable=True, subarray_after=1
         )
-        if indices is values:
-            values = np.copy(values)
+        indices, values = _distinct_buffers(indices, values)
         vi = ffi_new("GrB_Index**", ffi.from_buffer("GrB_Index*", indices))
         vx = ffi_new("void**", ffi.from_buffer("void*", values))
         if nvals is None:
@@ -987,6 +1014,7 @@ class ss:
         else:
             vhandle = vector._carg
             args = ()
+        check_values_size(values, dtype, nvals, is_iso)
         desc = get_descriptor(secure_import=secure_import, **opts)
         status = getattr(lib, f"GxB_Vector_{method}_CSC")(
             vhandle,
@@ -1000,6 +1028,7 @@ class ss:
             not sorted_index,
             NULL if desc is None else desc._carg,
         )
+        _unclaim_taken((indices, vi), (values, vx))
         if method == "import":
             check_status_carg(
                 status,
@@ -1009,8 +1038,6 @@ class ss:
             vector = gb.Vector._from_obj(vhandle, dtype, size, name=name)
         else:
             check_status(status, vector)
-        unclaim_buffer(indices)
-        unclaim_buffer(values)
         return vector
 
     @classmethod
@@ -1029,8 +1056,7 @@ class ss:
         name=None,
         **opts,
     ):
-        """
-        GxB_Vector_import_Bitmap.
+        """GxB_Vector_import_Bitmap.
 
         Create a new Vector from values and bitmap (as mask) arrays.
 
@@ -1053,12 +1079,17 @@ class ss:
             memory buffers to GraphBLAS, the arrays must:
                 - be C contiguous
                 - have the correct dtype (bool for bitmap)
-                - own its own data
+                - own its own data, allocated by GraphBLAS (arrays from ``export``,
+                  ``unpack`` and ``suitesparse_graphblas.utils.empty``) or by NumPy's
+                  default allocator (unless suitesparse-graphblas was initialized
+                  with ``memory_manager="c"``)
                 - be writeable
-            If all of these conditions are not met, then the data will be
+            If any of these conditions is not met, then the data will be
             copied and the original array will be unmodified.  If zero copy
             to GraphBLAS is successful, then the array will be modified to be
             read-only and will no longer own the data.
+            With ``secure_import=True`` the data is always copied, so the
+            arrays stay valid if the check fails.
         dtype : dtype, optional
             dtype of the new Vector.
             If not specified, this will be inferred from ``values``.
@@ -1071,6 +1102,7 @@ class ss:
         Returns
         -------
         Vector
+
         """
         return cls._import_bitmap(
             bitmap=bitmap,
@@ -1103,8 +1135,7 @@ class ss:
         name=None,
         **opts,
     ):
-        """
-        GxB_Vector_pack_Bitmap.
+        """GxB_Vector_pack_Bitmap.
 
         ``pack_bitmap`` is like ``import_bitmap`` except it "packs" data into an
         existing Vector.  This is the opposite of ``unpack("bitmap")``
@@ -1144,7 +1175,19 @@ class ss:
     ):
         if format is not None and format.lower() != "bitmap":
             raise ValueError(f"Invalid format: {format!r}.  Must be None or 'bitmap'.")
-        copy = not take_ownership
+        if method == "pack" and secure_import:
+            return _pack_securely(
+                cls._import_bitmap,
+                vector,
+                "bitmap",
+                opts,
+                bitmap=bitmap,
+                values=values,
+                nvals=nvals,
+                is_iso=is_iso,
+                take_ownership=take_ownership,
+            )
+        copy = not take_ownership or secure_import
         bitmap = ints_to_numpy_buffer(bitmap, np.bool_, copy=copy, ownable=True, name="bitmap")
         if method == "pack":
             dtype = vector.dtype
@@ -1152,8 +1195,7 @@ class ss:
         values, dtype = values_to_numpy_buffer(
             values, dtype, copy=copy, ownable=True, subarray_after=1
         )
-        if bitmap is values:
-            values = np.copy(values)
+        bitmap, values = _distinct_buffers(bitmap, values)
         vhandle = ffi_new("GrB_Vector*")
         vb = ffi_new("int8_t**", ffi.from_buffer("int8_t*", bitmap))
         vx = ffi_new("void**", ffi.from_buffer("void*", values))
@@ -1175,6 +1217,7 @@ class ss:
         else:
             vhandle = vector._carg
             args = ()
+        check_values_size(values, dtype, size, is_iso)
         desc = get_descriptor(secure_import=secure_import, **opts)
         status = getattr(lib, f"GxB_Vector_{method}_Bitmap")(
             vhandle,
@@ -1187,6 +1230,7 @@ class ss:
             nvals,
             NULL if desc is None else desc._carg,
         )
+        _unclaim_taken((bitmap, vb), (values, vx))
         if method == "import":
             check_status_carg(
                 status,
@@ -1196,8 +1240,6 @@ class ss:
             vector = gb.Vector._from_obj(vhandle, dtype, size, name=name)
         else:
             check_status(status, vector)
-        unclaim_buffer(bitmap)
-        unclaim_buffer(values)
         return vector
 
     @classmethod
@@ -1214,8 +1256,7 @@ class ss:
         name=None,
         **opts,
     ):
-        """
-        GxB_Vector_import_Full.
+        """GxB_Vector_import_Full.
 
         Create a new Vector from values.
 
@@ -1234,12 +1275,17 @@ class ss:
             memory buffers to GraphBLAS, the arrays must:
                 - be C contiguous
                 - have the correct dtype (bool for bitmap)
-                - own its own data
+                - own its own data, allocated by GraphBLAS (arrays from ``export``,
+                  ``unpack`` and ``suitesparse_graphblas.utils.empty``) or by NumPy's
+                  default allocator (unless suitesparse-graphblas was initialized
+                  with ``memory_manager="c"``)
                 - be writeable
-            If all of these conditions are not met, then the data will be
+            If any of these conditions is not met, then the data will be
             copied and the original array will be unmodified.  If zero copy
             to GraphBLAS is successful, then the array will be modified to be
             read-only and will no longer own the data.
+            With ``secure_import=True`` the data is always copied, so the
+            arrays stay valid if the check fails.
         dtype : dtype, optional
             dtype of the new Vector.
             If not specified, this will be inferred from ``values``.
@@ -1252,6 +1298,7 @@ class ss:
         Returns
         -------
         Vector
+
         """
         return cls._import_full(
             values=values,
@@ -1280,8 +1327,7 @@ class ss:
         name=None,
         **opts,
     ):
-        """
-        GxB_Vector_pack_Full.
+        """GxB_Vector_pack_Full.
 
         ``pack_full`` is like ``import_full`` except it "packs" data into an
         existing Vector.  This is the opposite of ``unpack("full")``
@@ -1317,7 +1363,17 @@ class ss:
     ):
         if format is not None and format.lower() != "full":
             raise ValueError(f"Invalid format: {format!r}.  Must be None or 'full'.")
-        copy = not take_ownership
+        if method == "pack" and secure_import:
+            return _pack_securely(
+                cls._import_full,
+                vector,
+                "full",
+                opts,
+                values=values,
+                is_iso=is_iso,
+                take_ownership=take_ownership,
+            )
+        copy = not take_ownership or secure_import
         if method == "pack":
             dtype = vector.dtype
             size = vector._size
@@ -1337,6 +1393,7 @@ class ss:
         else:
             vhandle = vector._carg
             args = ()
+        check_values_size(values, dtype, size, is_iso)
         desc = get_descriptor(secure_import=secure_import, **opts)
         status = getattr(lib, f"GxB_Vector_{method}_Full")(
             vhandle,
@@ -1346,6 +1403,7 @@ class ss:
             is_iso,
             NULL if desc is None else desc._carg,
         )
+        _unclaim_taken((values, vx))
         if method == "import":
             check_status_carg(
                 status,
@@ -1355,7 +1413,6 @@ class ss:
             vector = gb.Vector._from_obj(vhandle, dtype, size, name=name)
         else:
             check_status(status, vector)
-        unclaim_buffer(values)
         return vector
 
     @wrapdoc(head)
@@ -1371,6 +1428,7 @@ class ss:
         Returns
         -------
         Scalar
+
         """
         return prefix_scan(self._parent, op, name=name, within="scan", **opts)
 
@@ -1401,6 +1459,7 @@ class ss:
         See Also
         --------
         Matrix.ss.flatten : flatten a Matrix into a Vector.
+
         """
         return self._parent._as_matrix().ss.reshape(nrows, ncols, order, name=name, **opts)
 
@@ -1420,6 +1479,7 @@ class ss:
             The number of elements to choose
 
         **THIS API IS EXPERIMENTAL AND MAY CHANGE**
+
         """
         how = how.lower()
         if k < 0:
@@ -1588,6 +1648,7 @@ class ss:
         See Also
         --------
         Vector.ss.compactify
+
         """
         from ..vector import Vector
 
@@ -1632,10 +1693,10 @@ class ss:
             - "lz4hc": LZ4 compression that allows the compression level (1-9) to be set.
               Low compression level (1) is faster, high (9) is more compact.  Default is 9.
             - "zstd": ZSTD compression, which allows compression level (1-19) to be set.
-              Low compression level (1) is faster, high (19) is more compact.  Default is 19.
+              Low compression level (1) is faster, high (19) is more compact.  Default is 1.
             - "none" or None: no compression
-        level : int [1-9], optional
-            The compression level, between 1 to 9, to use with "lz4hc" and "zstd" compression.
+        level : int, optional
+            The compression level to use with "lz4hc" (1-9) and "zstd" (1-19) compression.
             Level 1 is the fastest and largest, and is the default for "zstd" compression.
             Level 9 is the default when using "lz4hc" compression.
         nthreads : int, optional
@@ -1643,16 +1704,41 @@ class ss:
             None, 0 or negative nthreads means to use the default number of threads.
 
         For best performance, this function returns a numpy array with uint8 dtype.
-        Use ``Vector.ss.deserialize(blob)`` to create a Vector from the result of serialization·
+        Use ``Vector.ss.deserialize(blob)`` to create a Vector from the result of serialization.
 
         This method is intended to support all serialization options from SuiteSparse:GraphBLAS.
 
         *Warning*: Behavior of serializing UDTs is experimental and may change in a future release.
+
         """
         desc = get_descriptor(compression=compression, compression_level=level, **opts)
         blob_handle = ffi_new("void**")
         blob_size_handle = ffi_new("GrB_Index*")
         parent = self._parent
+        if parent.dtype._is_udt:
+            # Get the name from the dtype and set it to the name of the vector so we can
+            # recreate the UDT. This is a bit hacky and we should restore the original name.
+            # First get the size of name.
+            dtype_size = ffi_new("size_t*")
+            status = lib.GrB_Type_get_SIZE(parent.dtype.gb_obj[0], dtype_size, lib.GrB_NAME)
+            check_status_carg(status, "Type", parent.dtype.gb_obj[0])
+            if dtype_size[0] >= lib.GxB_MAX_NAME_LEN:
+                # The dtype name is too long to store in the blob (GxB_Serialized_get_SIZE
+                # crashes on a name of GxB_MAX_NAME_LEN or more). For named UDTs, use the short
+                # registered name instead; anonymous UDTs cannot round-trip without dtype=.
+                if not parent.dtype._is_anonymous:
+                    val_obj = ffi.new("char[]", parent.dtype.name.encode())
+                    status = lib.GrB_Vector_set_String(parent._carg, val_obj, lib.GrB_NAME)
+                    check_status_carg(status, "Vector", parent._carg)
+            else:
+                # Then get the name
+                dtype_char = ffi_new(f"char[{dtype_size[0]}]")
+                status = lib.GrB_Type_get_String(parent.dtype.gb_obj[0], dtype_char, lib.GrB_NAME)
+                check_status_carg(status, "Type", parent.dtype.gb_obj[0])
+                # Then set the name
+                status = lib.GrB_Vector_set_String(parent._carg, dtype_char, lib.GrB_NAME)
+                check_status_carg(status, "Vector", parent._carg)
+
         check_status(
             lib.GxB_Vector_serialize(
                 blob_handle,
@@ -1687,6 +1773,7 @@ class ss:
         nthreads : int, optional
             The maximum number of threads to use when deserializing.
             None, 0 or negative nthreads means to use the default number of threads.
+
         """
         if isinstance(data, np.ndarray):
             data = ints_to_numpy_buffer(data, np.uint8)
@@ -1694,17 +1781,7 @@ class ss:
             data = np.frombuffer(data, np.uint8)
         data_obj = ffi.from_buffer("void*", data)
         if dtype is None:
-            # Get the dtype name first
-            cname = ffi_new(f"char[{lib.GxB_MAX_NAME_LEN}]")
-            info = lib.GxB_deserialize_type_name(
-                cname,
-                data_obj,
-                data.nbytes,
-            )
-            if info != lib.GrB_SUCCESS:
-                raise _error_code_lookup[info]("Vector deserialize failed to get the dtype name")
-            dtype_name = b"".join(itertools.takewhile(b"\x00".__ne__, cname)).decode()
-            dtype = _string_to_dtype(dtype_name)
+            dtype = _resolve_serialized_dtype(data_obj, data.nbytes, "Vector")
         else:
             dtype = lookup_dtype(dtype)
         desc = get_descriptor(**opts)
@@ -1773,3 +1850,10 @@ def random_choice(n, k):  # pragma: no cover (numba)
         for i in range(k):
             choices[i] = a[n + i]
     return choices
+
+
+# Imported last, so this module can be the first one imported: core.scalar imports
+# core.vector, which needs `ss` from here, and matrix.py leads to core.scalar too.
+from ..scalar import Scalar, _as_scalar  # noqa: E402 isort:skip
+from .matrix import _concat_mn  # noqa: E402 isort:skip
+from .prefix_scan import prefix_scan  # noqa: E402 isort:skip

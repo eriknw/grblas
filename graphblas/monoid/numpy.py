@@ -5,6 +5,7 @@ See list of numpy ufuncs supported by numpy here:
 https://numba.readthedocs.io/en/stable/reference/numpysupported.html#math-operations
 
 """
+
 import numpy as _np
 
 from .. import _STANDARD_OPERATOR_NAMES
@@ -39,7 +40,7 @@ _monoid_identities = {
     # Comparison functions
     "equal": {"BOOL": True},
     "logical_and": {"BOOL": True},
-    "logical_or": {"BOOL": True},
+    "logical_or": {"BOOL": False},
     "logical_xor": {"BOOL": False},
     "maximum": {
         "BOOL": False,
@@ -90,22 +91,23 @@ if _supports_complex:
 if (
     _config.get("mapnumpy")
     or _has_numba
-    and type(_numba.njit(lambda x, y: _np.fmax(x, y))(1, 2))  # pragma: no branch (numba)
-    is not float
+    and not isinstance(_numba.njit(lambda x, y: _np.fmax(x, y))(1, 2), float)  # pragma: no branch
 ):
-    # Incorrect behavior was introduced in numba 0.56.2 and numpy 1.23
+    # Incorrect behavior was introduced in numba 0.56.2 and numpy 1.23.
     # See: https://github.com/numba/numba/issues/8478
-    # MAINT: we may be able to remove the behavior-based check above in 2025
+    # MAINT (2026-05): the check above still tells fixed numba and numpy versions
+    # from broken ones. Once every supported version has the fix, this branch can
+    # become unconditional.
     _monoid_identities["fmax"].update(
         {
             "BOOL": False,
             "INT8": _np.iinfo(_np.int8).min,
             "UINT8": 0,
-            "INT16": _np.iinfo(_np.int8).min,
+            "INT16": _np.iinfo(_np.int16).min,
             "UINT16": 0,
-            "INT32": _np.iinfo(_np.int8).min,
+            "INT32": _np.iinfo(_np.int32).min,
             "UINT32": 0,
-            "INT64": _np.iinfo(_np.int8).min,
+            "INT64": _np.iinfo(_np.int64).min,
             "UINT64": 0,
         }
     )
@@ -170,7 +172,7 @@ def __dir__():
 def __getattr__(name):
     if name in _delayed:
         func, kwargs = _delayed.pop(name)
-        if type(kwargs["binaryop"]) is str:
+        if isinstance(kwargs["binaryop"], str):
             from ..binary import from_string
 
             kwargs["binaryop"] = from_string(kwargs["binaryop"])

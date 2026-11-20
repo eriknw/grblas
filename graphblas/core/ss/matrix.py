@@ -1,22 +1,29 @@
 import itertools
 
 import numpy as np
-from suitesparse_graphblas.utils import claim_buffer, claim_buffer_2d, unclaim_buffer
+from suitesparse_graphblas.utils import claim_buffer, claim_buffer_2d
 
 import graphblas as gb
 
 from ... import binary, monoid
 from ...dtypes import _INDEX, BOOL, INT64, UINT64, lookup_dtype
-from ...exceptions import _error_code_lookup, check_status, check_status_carg
+from ...exceptions import (
+    IndexOutOfBound,
+    InvalidValue,
+    _error_code_lookup,
+    check_status,
+    check_status_carg,
+)
 from .. import NULL, _has_numba, ffi, lib
 from ..base import call
-from ..dtypes import _string_to_dtype
 from ..operator import get_typed_op
-from ..scalar import Scalar, _as_scalar, _scalar_index
 from ..utils import (
     _CArray,
+    _distinct_buffers,
     _MatrixArray,
+    _ownable_copy,
     _Pointer,
+    check_values_size,
     get_order,
     get_shape,
     ints_to_numpy_buffer,
@@ -25,20 +32,84 @@ from ..utils import (
     values_to_numpy_buffer,
     wrapdoc,
 )
+from ._utils import _pack_securely, _resolve_serialized_dtype, _unclaim_taken, njit, prange
 from .config import BaseConfig
 from .descriptor import get_descriptor
 
-if _has_numba:
-    from numba import njit, prange
-else:
-
-    def njit(func=None, **kwargs):
-        if func is not None:
-            return func
-        return njit
-
-    prange = range
 ffi_new = ffi.new
+
+
+def _claim_values_2d(cdata, cdata_size, nrows, ncols, dtype, is_c_order):
+    """Like ``claim_buffer_2d``, for values, but keep each array-UDT element contiguous.
+
+    GraphBLAS stores an array UDT's element as one contiguous block. Given a subarray
+    dtype in column order, ``claim_buffer_2d`` makes the element's own axes the
+    slowest, so ``values[i, j]`` would not be the entry at ``(i, j)``. It also raises
+    ValueError for a subarray dtype when the buffer has more than ``nrows * ncols``
+    elements, which GraphBLAS can hand over: a full matrix resized smaller keeps its
+    buffer.
+
+    Row order with a buffer of exactly the right size still goes to ``claim_buffer_2d``,
+    whose array owns the buffer, so packing the values back can take them without a copy.
+    """
+    if not dtype.shape or (is_c_order and cdata_size == nrows * ncols):
+        return claim_buffer_2d(ffi, cdata, cdata_size, nrows, ncols, dtype, is_c_order)
+    values = claim_buffer(ffi, cdata, cdata_size, dtype)[: nrows * ncols]
+    if is_c_order:
+        return values.reshape(nrows, ncols, *dtype.shape)
+    return values.reshape(ncols, nrows, *dtype.shape).swapaxes(0, 1)
+
+
+def _values_in_column_order(values, dtype, copy):
+    """Return ``(values, dtype, owner, c_contiguous)`` for a fullc or bitmapc import.
+
+    GraphBLAS takes ``owner``'s memory, which has the elements in column order: as
+    ``owner`` if ``c_contiguous``, else as ``owner.T``.
+
+    An array UDT keeps each element contiguous. Fortran order of the whole array, as
+    other types use, would put the element's own axes slowest, so GraphBLAS would read
+    each element from scattered numbers. Values with one element per entry
+    (``values[i, j]``) have their two entry axes swapped into a copy. These are taken
+    as they are: a list of elements already in column order (as ``raw=True`` exports
+    them), numbers flat in that order, or one element (for an iso value).
+    """
+    # Converted once, to see the shape (and infer an array UDT from it). An array UDT's
+    # layout is decided below; other values go straight to Fortran order.
+    given = values
+    if isinstance(given, np.ndarray):
+        array_udt = given.ndim > 2 if dtype is None else bool(lookup_dtype(dtype).np_type.shape)
+    else:
+        array_udt = False
+    values, dtype = values_to_numpy_buffer(
+        values, dtype, order="K" if array_udt else "F", subarray_after=2
+    )
+    # When converting an ndarray to another dtype or order makes a new array, that array
+    # needs no second copy to be safe to hand over. Any other input is copied again when
+    # ``copy`` is set, since an object's ``__array__`` may return an array the object
+    # keeps. An empty array is copied too, which costs nothing: ``np.may_share_memory``
+    # is False for an empty array even against itself, so it cannot tell the caller's
+    # array from a new one.
+    if (
+        copy
+        and isinstance(given, np.ndarray)
+        and given.size > 0
+        and not np.may_share_memory(values, given)
+    ):
+        copy = False
+    sub = dtype.np_type.shape
+    if sub and values.ndim == 2 + len(sub) and values.shape[2:] == sub:
+        return values, dtype, _ownable_copy(values.swapaxes(0, 1), "C"), True
+    if sub and values.ndim > 1 and values.shape[1:] != sub and values.shape != sub:
+        dims = ", ".join(map(str, sub))
+        raise ValueError(
+            f"values of {dtype} in column order must have shape (nrows, ncols, {dims}) "
+            f"for an element per entry, (n, {dims}) or (n,) for a list in column order, "
+            f"or {sub} for one element, not {values.shape}"
+        )
+    values, dtype = values_to_numpy_buffer(
+        values, dtype, copy=copy, ownable=True, order="C" if sub else "F", subarray_after=2
+    )
+    return values, dtype, values, bool(sub)
 
 
 def head(matrix, n=10, dtype=None, *, sort=False):
@@ -58,7 +129,7 @@ def head(matrix, n=10, dtype=None, *, sort=False):
         dtype = matrix.dtype
     else:
         dtype = lookup_dtype(dtype)
-    rows, cols, vals = zip(*itertools.islice(matrix.ss.iteritems(), n))
+    rows, cols, vals = zip(*itertools.islice(matrix.ss.iteritems(), n), strict=True)
     return np.array(rows, np.uint64), np.array(cols, np.uint64), np.array(vals, dtype.np_type)
 
 
@@ -201,9 +272,18 @@ class ss:
 
     @property
     def iso_value(self):
+        """The value of every entry of an iso-valued Matrix, as a Scalar.
+
+        SuiteSparse can mark a Matrix with no entries as iso. It then has no value,
+        and the Scalar is empty, as for an empty reduction. Raises ValueError if
+        the Matrix is not iso-valued.
+        """
         if self.is_iso:
+            parent = self._parent
+            if parent.nvals == 0:
+                return Scalar(parent.dtype, name="")
             # This may not be thread-safe if the parent is being modified in another thread
-            return Scalar.from_value(next(self.itervalues()), dtype=self._parent.dtype, name="")
+            return Scalar.from_value(next(self.itervalues()), dtype=parent.dtype, name="")
         raise ValueError("Matrix is not iso-valued")
 
     @property
@@ -253,12 +333,10 @@ class ss:
     def orientation(self, order):
         if order == "columnwise":
             return "columnwise"
-        else:
-            return "rowwise"
+        return "rowwise"
 
     def build_diag(self, vector, k=0, **opts):
-        """
-        GxB_Matrix_diag.
+        """GxB_Matrix_diag.
 
         Construct a diagonal Matrix from the given vector.
         Existing entries in the Matrix are discarded.
@@ -286,8 +364,7 @@ class ss:
         )
 
     def split(self, chunks, *, name=None, **opts):
-        """
-        GxB_Matrix_split.
+        """GxB_Matrix_split.
 
         Split a Matrix into a 2D array of sub-matrices according to ``chunks``.
 
@@ -309,6 +386,7 @@ class ss:
         --------
         Matrix.ss.concat
         graphblas.ss.concat
+
         """
         from ..matrix import Matrix
 
@@ -368,8 +446,7 @@ class ss:
         )
 
     def concat(self, tiles, **opts):
-        """
-        GxB_Matrix_concat.
+        """GxB_Matrix_concat.
 
         Concatenate a 2D list of Matrix objects into the current Matrix.
         Any existing values in the current Matrix will be discarded.
@@ -383,13 +460,13 @@ class ss:
         --------
         Matrix.ss.split
         graphblas.ss.concat
+
         """
-        tiles, m, n, is_matrix = _concat_mn(tiles, is_matrix=True)
+        tiles, m, n, _is_matrix = _concat_mn(tiles, is_matrix=True)
         self._concat(tiles, m, n, opts)
 
     def build_scalar(self, rows, columns, value):
-        """
-        GxB_Matrix_build_Scalar.
+        """GxB_Matrix_build_Scalar.
 
         Like ``build``, but uses a scalar for all the values.
 
@@ -397,6 +474,7 @@ class ss:
         --------
         Matrix.build
         Matrix.from_coo
+
         """
         rows = ints_to_numpy_buffer(rows, np.uint64, name="row indices")
         columns = ints_to_numpy_buffer(columns, np.uint64, name="column indices")
@@ -543,8 +621,7 @@ class ss:
             lib.GxB_Iterator_free(it_ptr)
 
     def export(self, format=None, *, sort=False, give_ownership=False, raw=False, **opts):
-        """
-        GxB_Matrix_export_xxx.
+        """GxB_Matrix_export_xxx.
 
         Parameters
         ----------
@@ -594,6 +671,9 @@ class ss:
 
         Return values
             - Note: for ``raw=True``, arrays may be larger than specified.
+            - Note: for an array UDT, ``values`` has the element's own axes after those
+              shown, so with ``raw=False`` ``values[i, j]`` is the element at ``(i, j)``.
+              In "bitmapc" and "fullc" it is then not Fortran-ordered.
             - "csr" format
                 - indptr : ndarray(dtype=uint64, ndim=1, size=nrows + 1)
                 - col_indices : ndarray(dtype=uint64, ndim=1, size=nvals)
@@ -725,6 +805,7 @@ class ss:
 
         >>> pieces = A.ss.export()
         >>> A2 = Matrix.ss.import_any(**pieces)
+
         """
         return self._export(
             format,
@@ -736,8 +817,7 @@ class ss:
         )
 
     def unpack(self, format=None, *, sort=False, raw=False, **opts):
-        """
-        GxB_Matrix_unpack_xxx.
+        """GxB_Matrix_unpack_xxx.
 
         ``unpack`` is like ``export``, except that the Matrix remains valid but empty.
         ``pack_*`` methods are the opposite of ``unpack``.
@@ -861,7 +941,9 @@ class ss:
             return rv
 
         if method == "export":
-            mhandle = ffi_new("GrB_Matrix*", parent._carg)
+            # GraphBLAS frees the Matrix as it hands the arrays over, and sets this
+            # handle to NULL, so an error after that cannot leave it dangling
+            mhandle = parent.gb_obj
             type_ = ffi_new("GrB_Type*")
             nrows_ = ffi_new("GrB_Index*")
             ncols_ = ffi_new("GrB_Index*")
@@ -1112,20 +1194,20 @@ class ss:
                     if values.size > 1:  # pragma: no cover (suitesparse)
                         values = values[:1]
                 else:
-                    values = claim_buffer_2d(
-                        ffi,
-                        Ax[0],
-                        Ax_size[0] // dtype.itemsize,
-                        nrows,
-                        ncols,
-                        dtype,
-                        is_c_order,
+                    values = _claim_values_2d(
+                        Ax[0], Ax_size[0] // dtype.itemsize, nrows, ncols, dtype, is_c_order
                     )
             rv = {"bitmap": bitmap, "nvals": nvals_[0]}
             if raw:
                 rv["nrows"] = nrows
                 rv["ncols"] = ncols
         elif format in {"fullr", "fullc"}:
+            if parent._nvals != nrows * ncols:
+                # SuiteSparse refuses with GrB_INVALID_VALUE and no message.
+                raise InvalidValue(
+                    f"Matrix with {parent._nvals} of {nrows * ncols} entries is not full, "
+                    f"so it cannot {method} to format {format!r}"
+                )
             if format == "fullr":
                 cfunc = getattr(lib, f"GxB_Matrix_{method}_FullR")
             else:
@@ -1152,8 +1234,8 @@ class ss:
                 rv = {"nrows": nrows, "ncols": ncols}
             else:
                 is_c_order = format == "fullr"
-                values = claim_buffer_2d(
-                    ffi, Ax[0], Ax_size[0] // dtype.itemsize, nrows, ncols, dtype, is_c_order
+                values = _claim_values_2d(
+                    Ax[0], Ax_size[0] // dtype.itemsize, nrows, ncols, dtype, is_c_order
                 )
                 rv = {}
         else:
@@ -1162,8 +1244,6 @@ class ss:
         rv["is_iso"] = is_iso
         rv["format"] = format
         rv["values"] = values
-        if method == "export":
-            parent.gb_obj[0] = NULL
         if parent.dtype._is_udt:
             rv["dtype"] = parent.dtype
         return rv
@@ -1186,8 +1266,7 @@ class ss:
         name=None,
         **opts,
     ):
-        """
-        GxB_Matrix_import_CSR.
+        """GxB_Matrix_import_CSR.
 
         Create a new Matrix from standard CSR format.
 
@@ -1209,12 +1288,17 @@ class ss:
             memory buffers to GraphBLAS, the arrays must:
                 - be C contiguous
                 - have the correct dtype (uint64 for indptr and col_indices)
-                - own its own data
+                - own its own data, allocated by GraphBLAS (arrays from ``export``,
+                  ``unpack`` and ``suitesparse_graphblas.utils.empty``) or by NumPy's
+                  default allocator (unless suitesparse-graphblas was initialized
+                  with ``memory_manager="c"``)
                 - be writeable
-            If all of these conditions are not met, then the data will be
+            If any of these conditions is not met, then the data will be
             copied and the original array will be unmodified.  If zero copy
             to GraphBLAS is successful, then the array will be modified to be
             read-only and will no longer own the data.
+            With ``secure_import=True`` the data is always copied, so the
+            arrays stay valid if the check fails.
         dtype : dtype, optional
             dtype of the new Matrix.
             If not specified, this will be inferred from ``values``.
@@ -1227,6 +1311,7 @@ class ss:
         Returns
         -------
         Matrix
+
         """
         return cls._import_csr(
             nrows=nrows,
@@ -1263,8 +1348,7 @@ class ss:
         name=None,
         **opts,
     ):
-        """
-        GxB_Matrix_pack_CSR.
+        """GxB_Matrix_pack_CSR.
 
         ``pack_csr`` is like ``import_csr`` except it "packs" data into an
         existing Matrix.  This is the opposite of ``unpack("csr")``
@@ -1307,7 +1391,20 @@ class ss:
     ):
         if format is not None and format.lower() != "csr":
             raise ValueError(f"Invalid format: {format!r}.  Must be None or 'csr'.")
-        copy = not take_ownership
+        if method == "pack" and secure_import:
+            return _pack_securely(
+                cls._import_csr,
+                matrix,
+                "csr",
+                opts,
+                indptr=indptr,
+                values=values,
+                col_indices=col_indices,
+                is_iso=is_iso,
+                sorted_cols=sorted_cols,
+                take_ownership=take_ownership,
+            )
+        copy = not take_ownership or secure_import
         indptr = ints_to_numpy_buffer(
             indptr, np.uint64, copy=copy, ownable=True, name="index pointers"
         )
@@ -1319,8 +1416,7 @@ class ss:
         values, dtype = values_to_numpy_buffer(
             values, dtype, copy=copy, ownable=True, subarray_after=1
         )
-        if col_indices is values:
-            values = np.copy(values)
+        indptr, col_indices, values = _distinct_buffers(indptr, col_indices, values)
         Ap = ffi_new("GrB_Index**", ffi.from_buffer("GrB_Index*", indptr))
         Aj = ffi_new("GrB_Index**", ffi.from_buffer("GrB_Index*", col_indices))
         Ax = ffi_new("void**", ffi.from_buffer("void*", values))
@@ -1330,6 +1426,8 @@ class ss:
         else:
             mhandle = matrix._carg
             args = ()
+        n = nrows if method == "import" else matrix._nrows
+        check_values_size(values, dtype, n, is_iso, indptr=indptr, indices=col_indices)
         desc = get_descriptor(secure_import=secure_import, **opts)
         status = getattr(lib, f"GxB_Matrix_{method}_CSR")(
             mhandle,
@@ -1344,6 +1442,7 @@ class ss:
             not sorted_cols,
             NULL if desc is None else desc._carg,
         )
+        _unclaim_taken((indptr, Ap), (col_indices, Aj), (values, Ax))
         if method == "import":
             check_status_carg(
                 status,
@@ -1353,9 +1452,6 @@ class ss:
             matrix = gb.Matrix._from_obj(mhandle, dtype, nrows, ncols, name=name)
         else:
             check_status(status, matrix)
-        unclaim_buffer(indptr)
-        unclaim_buffer(col_indices)
-        unclaim_buffer(values)
         return matrix
 
     @classmethod
@@ -1376,8 +1472,7 @@ class ss:
         name=None,
         **opts,
     ):
-        """
-        GxB_Matrix_import_CSC.
+        """GxB_Matrix_import_CSC.
 
         Create a new Matrix from standard CSC format.
 
@@ -1399,12 +1494,17 @@ class ss:
             memory buffers to GraphBLAS, the arrays must:
                 - be C contiguous
                 - have the correct dtype (uint64 for indptr and row_indices)
-                - own its own data
+                - own its own data, allocated by GraphBLAS (arrays from ``export``,
+                  ``unpack`` and ``suitesparse_graphblas.utils.empty``) or by NumPy's
+                  default allocator (unless suitesparse-graphblas was initialized
+                  with ``memory_manager="c"``)
                 - be writeable
-            If all of these conditions are not met, then the data will be
+            If any of these conditions is not met, then the data will be
             copied and the original array will be unmodified.  If zero copy
             to GraphBLAS is successful, then the array will be modified to be
             read-only and will no longer own the data.
+            With ``secure_import=True`` the data is always copied, so the
+            arrays stay valid if the check fails.
         dtype : dtype, optional
             dtype of the new Matrix.
             If not specified, this will be inferred from ``values``.
@@ -1417,6 +1517,7 @@ class ss:
         Returns
         -------
         Matrix
+
         """
         return cls._import_csc(
             nrows=nrows,
@@ -1453,8 +1554,7 @@ class ss:
         name=None,
         **opts,
     ):
-        """
-        GxB_Matrix_pack_CSC.
+        """GxB_Matrix_pack_CSC.
 
         ``pack_csc`` is like ``import_csc`` except it "packs" data into an
         existing Matrix.  This is the opposite of ``unpack("csc")``
@@ -1497,7 +1597,20 @@ class ss:
     ):
         if format is not None and format.lower() != "csc":
             raise ValueError(f"Invalid format: {format!r}  Must be None or 'csc'.")
-        copy = not take_ownership
+        if method == "pack" and secure_import:
+            return _pack_securely(
+                cls._import_csc,
+                matrix,
+                "csc",
+                opts,
+                indptr=indptr,
+                values=values,
+                row_indices=row_indices,
+                is_iso=is_iso,
+                sorted_rows=sorted_rows,
+                take_ownership=take_ownership,
+            )
+        copy = not take_ownership or secure_import
         indptr = ints_to_numpy_buffer(
             indptr, np.uint64, copy=copy, ownable=True, name="index pointers"
         )
@@ -1509,8 +1622,7 @@ class ss:
         values, dtype = values_to_numpy_buffer(
             values, dtype, copy=copy, ownable=True, subarray_after=1
         )
-        if row_indices is values:
-            values = np.copy(values)
+        indptr, row_indices, values = _distinct_buffers(indptr, row_indices, values)
         Ap = ffi_new("GrB_Index**", ffi.from_buffer("GrB_Index*", indptr))
         Ai = ffi_new("GrB_Index**", ffi.from_buffer("GrB_Index*", row_indices))
         Ax = ffi_new("void**", ffi.from_buffer("void*", values))
@@ -1520,6 +1632,8 @@ class ss:
         else:
             mhandle = matrix._carg
             args = ()
+        n = ncols if method == "import" else matrix._ncols
+        check_values_size(values, dtype, n, is_iso, indptr=indptr, indices=row_indices)
         desc = get_descriptor(secure_import=secure_import, **opts)
         status = getattr(lib, f"GxB_Matrix_{method}_CSC")(
             mhandle,
@@ -1534,6 +1648,7 @@ class ss:
             not sorted_rows,
             NULL if desc is None else desc._carg,
         )
+        _unclaim_taken((indptr, Ap), (row_indices, Ai), (values, Ax))
         if method == "import":
             check_status_carg(
                 status,
@@ -1543,9 +1658,6 @@ class ss:
             matrix = gb.Matrix._from_obj(mhandle, dtype, nrows, ncols, name=name)
         else:
             check_status(status, matrix)
-        unclaim_buffer(indptr)
-        unclaim_buffer(row_indices)
-        unclaim_buffer(values)
         return matrix
 
     @classmethod
@@ -1568,8 +1680,7 @@ class ss:
         name=None,
         **opts,
     ):
-        """
-        GxB_Matrix_import_HyperCSR.
+        """GxB_Matrix_import_HyperCSR.
 
         Create a new Matrix from standard HyperCSR format.
 
@@ -1595,12 +1706,17 @@ class ss:
             memory buffers to GraphBLAS, the arrays must:
                 - be C contiguous
                 - have the correct dtype (uint64 for rows, indptr, col_indices)
-                - own its own data
+                - own its own data, allocated by GraphBLAS (arrays from ``export``,
+                  ``unpack`` and ``suitesparse_graphblas.utils.empty``) or by NumPy's
+                  default allocator (unless suitesparse-graphblas was initialized
+                  with ``memory_manager="c"``)
                 - be writeable
-            If all of these conditions are not met, then the data will be
+            If any of these conditions is not met, then the data will be
             copied and the original array will be unmodified.  If zero copy
             to GraphBLAS is successful, then the array will be modified to be
             read-only and will no longer own the data.
+            With ``secure_import=True`` the data is always copied, so the
+            arrays stay valid if the check fails.
         dtype : dtype, optional
             dtype of the new Matrix.
             If not specified, this will be inferred from ``values``.
@@ -1613,6 +1729,7 @@ class ss:
         Returns
         -------
         Matrix
+
         """
         return cls._import_hypercsr(
             nrows=nrows,
@@ -1653,8 +1770,7 @@ class ss:
         name=None,
         **opts,
     ):
-        """
-        GxB_Matrix_pack_HyperCSR.
+        """GxB_Matrix_pack_HyperCSR.
 
         ``pack_hypercsr`` is like ``import_hypercsr`` except it "packs" data into an
         existing Matrix.  This is the opposite of ``unpack("hypercsr")``
@@ -1701,7 +1817,22 @@ class ss:
     ):
         if format is not None and format.lower() != "hypercsr":
             raise ValueError(f"Invalid format: {format!r}  Must be None or 'hypercsr'.")
-        copy = not take_ownership
+        if method == "pack" and secure_import:
+            return _pack_securely(
+                cls._import_hypercsr,
+                matrix,
+                "hypercsr",
+                opts,
+                rows=rows,
+                indptr=indptr,
+                values=values,
+                col_indices=col_indices,
+                nvec=nvec,
+                is_iso=is_iso,
+                sorted_cols=sorted_cols,
+                take_ownership=take_ownership,
+            )
+        copy = not take_ownership or secure_import
         indptr = ints_to_numpy_buffer(
             indptr, np.uint64, copy=copy, ownable=True, name="index pointers"
         )
@@ -1716,8 +1847,7 @@ class ss:
         )
         if not is_iso and values.ndim == 0:
             is_iso = True
-        if col_indices is values:
-            values = np.copy(values)
+        indptr, rows, col_indices, values = _distinct_buffers(indptr, rows, col_indices, values)
         Ap = ffi_new("GrB_Index**", ffi.from_buffer("GrB_Index*", indptr))
         Ah = ffi_new("GrB_Index**", ffi.from_buffer("GrB_Index*", rows))
         Aj = ffi_new("GrB_Index**", ffi.from_buffer("GrB_Index*", col_indices))
@@ -1740,6 +1870,7 @@ class ss:
         else:
             mhandle = matrix._carg
             args = ()
+        check_values_size(values, dtype, nvec, is_iso, indptr=indptr, indices=col_indices)
         desc = get_descriptor(secure_import=secure_import, **opts)
         status = getattr(lib, f"GxB_Matrix_{method}_HyperCSR")(
             mhandle,
@@ -1757,6 +1888,7 @@ class ss:
             not sorted_cols,
             NULL if desc is None else desc._carg,
         )
+        _unclaim_taken((indptr, Ap), (rows, Ah), (col_indices, Aj), (values, Ax))
         if method == "import":
             check_status_carg(
                 status,
@@ -1766,10 +1898,6 @@ class ss:
             matrix = gb.Matrix._from_obj(mhandle, dtype, nrows, ncols, name=name)
         else:
             check_status(status, matrix)
-        unclaim_buffer(indptr)
-        unclaim_buffer(rows)
-        unclaim_buffer(col_indices)
-        unclaim_buffer(values)
         return matrix
 
     @classmethod
@@ -1792,8 +1920,7 @@ class ss:
         name=None,
         **opts,
     ):
-        """
-        GxB_Matrix_import_HyperCSC.
+        """GxB_Matrix_import_HyperCSC.
 
         Create a new Matrix from standard HyperCSC format.
 
@@ -1819,12 +1946,17 @@ class ss:
             memory buffers to GraphBLAS, the arrays must:
                 - be C contiguous
                 - have the correct dtype (uint64 for indptr and row_indices)
-                - own its own data
+                - own its own data, allocated by GraphBLAS (arrays from ``export``,
+                  ``unpack`` and ``suitesparse_graphblas.utils.empty``) or by NumPy's
+                  default allocator (unless suitesparse-graphblas was initialized
+                  with ``memory_manager="c"``)
                 - be writeable
-            If all of these conditions are not met, then the data will be
+            If any of these conditions is not met, then the data will be
             copied and the original array will be unmodified.  If zero copy
             to GraphBLAS is successful, then the array will be modified to be
             read-only and will no longer own the data.
+            With ``secure_import=True`` the data is always copied, so the
+            arrays stay valid if the check fails.
         dtype : dtype, optional
             dtype of the new Matrix.
             If not specified, this will be inferred from ``values``.
@@ -1837,6 +1969,7 @@ class ss:
         Returns
         -------
         Matrix
+
         """
         return cls._import_hypercsc(
             nrows=nrows,
@@ -1877,8 +2010,7 @@ class ss:
         name=None,
         **opts,
     ):
-        """
-        GxB_Matrix_pack_HyperCSC.
+        """GxB_Matrix_pack_HyperCSC.
 
         ``pack_hypercsc`` is like ``import_hypercsc`` except it "packs" data into an
         existing Matrix.  This is the opposite of ``unpack("hypercsc")``
@@ -1925,7 +2057,22 @@ class ss:
     ):
         if format is not None and format.lower() != "hypercsc":
             raise ValueError(f"Invalid format: {format!r}  Must be None or 'hypercsc'.")
-        copy = not take_ownership
+        if method == "pack" and secure_import:
+            return _pack_securely(
+                cls._import_hypercsc,
+                matrix,
+                "hypercsc",
+                opts,
+                cols=cols,
+                indptr=indptr,
+                values=values,
+                row_indices=row_indices,
+                nvec=nvec,
+                is_iso=is_iso,
+                sorted_rows=sorted_rows,
+                take_ownership=take_ownership,
+            )
+        copy = not take_ownership or secure_import
         indptr = ints_to_numpy_buffer(
             indptr, np.uint64, copy=copy, ownable=True, name="index pointers"
         )
@@ -1938,8 +2085,7 @@ class ss:
         values, dtype = values_to_numpy_buffer(
             values, dtype, copy=copy, ownable=True, subarray_after=1
         )
-        if row_indices is values:
-            values = np.copy(values)
+        indptr, cols, row_indices, values = _distinct_buffers(indptr, cols, row_indices, values)
         if not is_iso and values.ndim == 0:
             is_iso = True
         Ap = ffi_new("GrB_Index**", ffi.from_buffer("GrB_Index*", indptr))
@@ -1964,6 +2110,7 @@ class ss:
         else:
             mhandle = matrix._carg
             args = ()
+        check_values_size(values, dtype, nvec, is_iso, indptr=indptr, indices=row_indices)
         desc = get_descriptor(secure_import=secure_import, **opts)
         status = getattr(lib, f"GxB_Matrix_{method}_HyperCSC")(
             mhandle,
@@ -1981,6 +2128,7 @@ class ss:
             not sorted_rows,
             NULL if desc is None else desc._carg,
         )
+        _unclaim_taken((indptr, Ap), (cols, Ah), (row_indices, Ai), (values, Ax))
         if method == "import":
             check_status_carg(
                 status,
@@ -1990,10 +2138,6 @@ class ss:
             matrix = gb.Matrix._from_obj(mhandle, dtype, nrows, ncols, name=name)
         else:
             check_status(status, matrix)
-        unclaim_buffer(indptr)
-        unclaim_buffer(cols)
-        unclaim_buffer(row_indices)
-        unclaim_buffer(values)
         return matrix
 
     @classmethod
@@ -2013,8 +2157,7 @@ class ss:
         name=None,
         **opts,
     ):
-        """
-        GxB_Matrix_import_BitmapR.
+        """GxB_Matrix_import_BitmapR.
 
         Create a new Matrix from values and bitmap (as mask) arrays.
 
@@ -2042,12 +2185,17 @@ class ss:
             memory buffers to GraphBLAS, the arrays must:
                 - be C contiguous
                 - have the correct dtype (bool for bitmap)
-                - own its own data
+                - own its own data, allocated by GraphBLAS (arrays from ``export``,
+                  ``unpack`` and ``suitesparse_graphblas.utils.empty``) or by NumPy's
+                  default allocator (unless suitesparse-graphblas was initialized
+                  with ``memory_manager="c"``)
                 - be writeable
-            If all of these conditions are not met, then the data will be
+            If any of these conditions is not met, then the data will be
             copied and the original array will be unmodified.  If zero copy
             to GraphBLAS is successful, then the array will be modified to be
             read-only and will no longer own the data.
+            With ``secure_import=True`` the data is always copied, so the
+            arrays stay valid if the check fails.
         dtype : dtype, optional
             dtype of the new Matrix.
             If not specified, this will be inferred from ``values``.
@@ -2060,6 +2208,7 @@ class ss:
         Returns
         -------
         Matrix
+
         """
         return cls._import_bitmapr(
             bitmap=bitmap,
@@ -2094,8 +2243,7 @@ class ss:
         name=None,
         **opts,
     ):
-        """
-        GxB_Matrix_pack_BitmapR.
+        """GxB_Matrix_pack_BitmapR.
 
         ``pack_bitmapr`` is like ``import_bitmapr`` except it "packs" data into an
         existing Matrix.  This is the opposite of ``unpack("bitmapr")``
@@ -2136,7 +2284,19 @@ class ss:
     ):
         if format is not None and format.lower() != "bitmapr":
             raise ValueError(f"Invalid format: {format!r}  Must be None or 'bitmapr'.")
-        copy = not take_ownership
+        if method == "pack" and secure_import:
+            return _pack_securely(
+                cls._import_bitmapr,
+                matrix,
+                "bitmapr",
+                opts,
+                bitmap=bitmap,
+                values=values,
+                nvals=nvals,
+                is_iso=is_iso,
+                take_ownership=take_ownership,
+            )
+        copy = not take_ownership or secure_import
         bitmap = ints_to_numpy_buffer(
             bitmap, np.bool_, copy=copy, ownable=True, order="C", name="bitmap"
         )
@@ -2145,8 +2305,7 @@ class ss:
         values, dtype = values_to_numpy_buffer(
             values, dtype, copy=copy, ownable=True, order="C", subarray_after=2
         )
-        if bitmap is values:
-            values = np.copy(values)
+        bitmap, values = _distinct_buffers(bitmap, values)
         if method == "import":
             nrows, ncols = get_shape(nrows, ncols, dtype, bitmap=bitmap, values=values)
         else:
@@ -2164,6 +2323,7 @@ class ss:
         else:
             mhandle = matrix._carg
             args = ()
+        check_values_size(values, dtype, nrows * ncols, is_iso)
         desc = get_descriptor(secure_import=secure_import, **opts)
         status = getattr(lib, f"GxB_Matrix_{method}_BitmapR")(
             mhandle,
@@ -2176,6 +2336,7 @@ class ss:
             nvals,
             NULL if desc is None else desc._carg,
         )
+        _unclaim_taken((bitmap, Ab), (values, Ax))
         if method == "import":
             check_status_carg(
                 status,
@@ -2185,8 +2346,6 @@ class ss:
             matrix = gb.Matrix._from_obj(mhandle, dtype, nrows, ncols, name=name)
         else:
             check_status(status, matrix)
-        unclaim_buffer(bitmap)
-        unclaim_buffer(values)
         return matrix
 
     @classmethod
@@ -2206,8 +2365,7 @@ class ss:
         name=None,
         **opts,
     ):
-        """
-        GxB_Matrix_import_BitmapC.
+        """GxB_Matrix_import_BitmapC.
 
         Create a new Matrix from values and bitmap (as mask) arrays.
 
@@ -2233,14 +2391,21 @@ class ss:
             If True, perform a zero-copy data transfer from input numpy arrays
             to GraphBLAS if possible.  To give ownership of the underlying
             memory buffers to GraphBLAS, the arrays must:
-                - be FORTRAN contiguous
+                - be FORTRAN contiguous, or for an array UDT, be a C-contiguous list
+                  of elements in column order, as ``raw=True`` exports them (values
+                  of shape ``(nrows, ncols, *element)`` are always copied)
                 - have the correct dtype (bool for bitmap)
-                - own its own data
+                - own its own data, allocated by GraphBLAS (arrays from ``export``,
+                  ``unpack`` and ``suitesparse_graphblas.utils.empty``) or by NumPy's
+                  default allocator (unless suitesparse-graphblas was initialized
+                  with ``memory_manager="c"``)
                 - be writeable
-            If all of these conditions are not met, then the data will be
+            If any of these conditions is not met, then the data will be
             copied and the original array will be unmodified.  If zero copy
             to GraphBLAS is successful, then the array will be modified to be
             read-only and will no longer own the data.
+            With ``secure_import=True`` the data is always copied, so the
+            arrays stay valid if the check fails.
         dtype : dtype, optional
             dtype of the new Matrix.
             If not specified, this will be inferred from ``values``.
@@ -2253,6 +2418,7 @@ class ss:
         Returns
         -------
         Matrix
+
         """
         return cls._import_bitmapc(
             bitmap=bitmap,
@@ -2287,8 +2453,7 @@ class ss:
         name=None,
         **opts,
     ):
-        """
-        GxB_Matrix_pack_BitmapC.
+        """GxB_Matrix_pack_BitmapC.
 
         ``pack_bitmapc`` is like ``import_bitmapc`` except it "packs" data into an
         existing Matrix.  This is the opposite of ``unpack("bitmapc")``
@@ -2329,23 +2494,32 @@ class ss:
     ):
         if format is not None and format.lower() != "bitmapc":
             raise ValueError(f"Invalid format: {format!r}  Must be None or 'bitmapc'.")
-        copy = not take_ownership
+        if method == "pack" and secure_import:
+            return _pack_securely(
+                cls._import_bitmapc,
+                matrix,
+                "bitmapc",
+                opts,
+                bitmap=bitmap,
+                values=values,
+                nvals=nvals,
+                is_iso=is_iso,
+                take_ownership=take_ownership,
+            )
+        copy = not take_ownership or secure_import
         bitmap = ints_to_numpy_buffer(
             bitmap, np.bool_, copy=copy, ownable=True, order="F", name="bitmap"
         )
         if method == "pack":
             dtype = matrix.dtype
-        values, dtype = values_to_numpy_buffer(
-            values, dtype, copy=copy, ownable=True, order="F", subarray_after=2
-        )
-        if bitmap is values:
-            values = np.copy(values)
+        values, dtype, owner, c_contiguous = _values_in_column_order(values, dtype, copy)
+        bitmap, owner = _distinct_buffers(bitmap, owner)
         if method == "import":
             nrows, ncols = get_shape(nrows, ncols, dtype, bitmap=bitmap, values=values)
         else:
             nrows, ncols = matrix.shape
         Ab = ffi_new("int8_t**", ffi.from_buffer("int8_t*", bitmap.T))
-        Ax = ffi_new("void**", ffi.from_buffer("void*", values.T))
+        Ax = ffi_new("void**", ffi.from_buffer("void*", owner if c_contiguous else owner.T))
         if nvals is None:
             if bitmap.size == nrows * ncols:
                 nvals = np.count_nonzero(bitmap)
@@ -2357,6 +2531,7 @@ class ss:
         else:
             mhandle = matrix._carg
             args = ()
+        check_values_size(values, dtype, nrows * ncols, is_iso)
         desc = get_descriptor(secure_import=secure_import, **opts)
         status = getattr(lib, f"GxB_Matrix_{method}_BitmapC")(
             mhandle,
@@ -2364,11 +2539,12 @@ class ss:
             Ab,
             Ax,
             bitmap.nbytes,
-            values.nbytes,
+            owner.nbytes,
             is_iso,
             nvals,
             NULL if desc is None else desc._carg,
         )
+        _unclaim_taken((bitmap, Ab), (owner, Ax))
         if method == "import":
             check_status_carg(
                 status,
@@ -2378,8 +2554,6 @@ class ss:
             matrix = gb.Matrix._from_obj(mhandle, dtype, nrows, ncols, name=name)
         else:
             check_status(status, matrix)
-        unclaim_buffer(bitmap)
-        unclaim_buffer(values)
         return matrix
 
     @classmethod
@@ -2397,8 +2571,7 @@ class ss:
         name=None,
         **opts,
     ):
-        """
-        GxB_Matrix_import_FullR.
+        """GxB_Matrix_import_FullR.
 
         Create a new Matrix from values.
 
@@ -2421,12 +2594,17 @@ class ss:
             memory buffers to GraphBLAS, the arrays must:
                 - be C contiguous
                 - have the correct dtype
-                - own its own data
+                - own its own data, allocated by GraphBLAS (arrays from ``export``,
+                  ``unpack`` and ``suitesparse_graphblas.utils.empty``) or by NumPy's
+                  default allocator (unless suitesparse-graphblas was initialized
+                  with ``memory_manager="c"``)
                 - be writeable
-            If all of these conditions are not met, then the data will be
+            If any of these conditions is not met, then the data will be
             copied and the original array will be unmodified.  If zero copy
             to GraphBLAS is successful, then the array will be modified to be
             read-only and will no longer own the data.
+            With ``secure_import=True`` the data is always copied, so the
+            arrays stay valid if the check fails.
         dtype : dtype, optional
             dtype of the new Matrix.
             If not specified, this will be inferred from ``values``.
@@ -2439,6 +2617,7 @@ class ss:
         Returns
         -------
         Matrix
+
         """
         return cls._import_fullr(
             values=values,
@@ -2469,8 +2648,7 @@ class ss:
         name=None,
         **opts,
     ):
-        """
-        GxB_Matrix_pack_FullR.
+        """GxB_Matrix_pack_FullR.
 
         ``pack_fullr`` is like ``import_fullr`` except it "packs" data into an
         existing Matrix.  This is the opposite of ``unpack("fullr")``
@@ -2507,7 +2685,17 @@ class ss:
     ):
         if format is not None and format.lower() != "fullr":
             raise ValueError(f"Invalid format: {format!r}  Must be None or 'fullr'.")
-        copy = not take_ownership
+        if method == "pack" and secure_import:
+            return _pack_securely(
+                cls._import_fullr,
+                matrix,
+                "fullr",
+                opts,
+                values=values,
+                is_iso=is_iso,
+                take_ownership=take_ownership,
+            )
+        copy = not take_ownership or secure_import
         if method == "pack":
             dtype = matrix.dtype
         values, dtype = values_to_numpy_buffer(
@@ -2525,10 +2713,12 @@ class ss:
         else:
             mhandle = matrix._carg
             args = ()
+        check_values_size(values, dtype, nrows * ncols, is_iso)
         desc = get_descriptor(secure_import=secure_import, **opts)
         status = getattr(lib, f"GxB_Matrix_{method}_FullR")(
             mhandle, *args, Ax, values.nbytes, is_iso, NULL if desc is None else desc._carg
         )
+        _unclaim_taken((values, Ax))
         if method == "import":
             check_status_carg(
                 status,
@@ -2538,7 +2728,6 @@ class ss:
             matrix = gb.Matrix._from_obj(mhandle, dtype, nrows, ncols, name=name)
         else:
             check_status(status, matrix)
-        unclaim_buffer(values)
         return matrix
 
     @classmethod
@@ -2556,8 +2745,7 @@ class ss:
         name=None,
         **opts,
     ):
-        """
-        GxB_Matrix_import_FullC.
+        """GxB_Matrix_import_FullC.
 
         Create a new Matrix from values.
 
@@ -2578,14 +2766,21 @@ class ss:
             If True, perform a zero-copy data transfer from input numpy arrays
             to GraphBLAS if possible.  To give ownership of the underlying
             memory buffers to GraphBLAS, the arrays must:
-                - be FORTRAN contiguous
+                - be FORTRAN contiguous, or for an array UDT, be a C-contiguous list
+                  of elements in column order, as ``raw=True`` exports them (values
+                  of shape ``(nrows, ncols, *element)`` are always copied)
                 - have the correct dtype
-                - own its own data
+                - own its own data, allocated by GraphBLAS (arrays from ``export``,
+                  ``unpack`` and ``suitesparse_graphblas.utils.empty``) or by NumPy's
+                  default allocator (unless suitesparse-graphblas was initialized
+                  with ``memory_manager="c"``)
                 - be writeable
-            If all of these conditions are not met, then the data will be
+            If any of these conditions is not met, then the data will be
             copied and the original array will be unmodified.  If zero copy
             to GraphBLAS is successful, then the array will be modified to be
             read-only and will no longer own the data.
+            With ``secure_import=True`` the data is always copied, so the
+            arrays stay valid if the check fails.
         dtype : dtype, optional
             dtype of the new Matrix.
             If not specified, this will be inferred from ``values``.
@@ -2598,6 +2793,7 @@ class ss:
         Returns
         -------
         Matrix
+
         """
         return cls._import_fullc(
             values=values,
@@ -2628,8 +2824,7 @@ class ss:
         name=None,
         **opts,
     ):
-        """
-        GxB_Matrix_pack_FullC.
+        """GxB_Matrix_pack_FullC.
 
         ``pack_fullc`` is like ``import_fullc`` except it "packs" data into an
         existing Matrix.  This is the opposite of ``unpack("fullc")``
@@ -2666,27 +2861,37 @@ class ss:
     ):
         if format is not None and format.lower() != "fullc":
             raise ValueError(f"Invalid format: {format!r}.  Must be None or 'fullc'.")
-        copy = not take_ownership
+        if method == "pack" and secure_import:
+            return _pack_securely(
+                cls._import_fullc,
+                matrix,
+                "fullc",
+                opts,
+                values=values,
+                is_iso=is_iso,
+                take_ownership=take_ownership,
+            )
+        copy = not take_ownership or secure_import
         if method == "pack":
             dtype = matrix.dtype
-        values, dtype = values_to_numpy_buffer(
-            values, dtype, copy=copy, order="F", ownable=True, subarray_after=2
-        )
+        values, dtype, owner, c_contiguous = _values_in_column_order(values, dtype, copy)
         if method == "import":
             nrows, ncols = get_shape(nrows, ncols, dtype, values=values)
         else:
             nrows, ncols = matrix.shape
-        Ax = ffi_new("void**", ffi.from_buffer("void*", values.T))
+        Ax = ffi_new("void**", ffi.from_buffer("void*", owner if c_contiguous else owner.T))
         if method == "import":
             mhandle = ffi_new("GrB_Matrix*")
             args = (dtype._carg, nrows, ncols)
         else:
             mhandle = matrix._carg
             args = ()
+        check_values_size(values, dtype, nrows * ncols, is_iso)
         desc = get_descriptor(secure_import=secure_import, **opts)
         status = getattr(lib, f"GxB_Matrix_{method}_FullC")(
-            mhandle, *args, Ax, values.nbytes, is_iso, NULL if desc is None else desc._carg
+            mhandle, *args, Ax, owner.nbytes, is_iso, NULL if desc is None else desc._carg
         )
+        _unclaim_taken((owner, Ax))
         if method == "import":
             check_status_carg(
                 status,
@@ -2696,7 +2901,6 @@ class ss:
             matrix = gb.Matrix._from_obj(mhandle, dtype, nrows, ncols, name=name)
         else:
             check_status(status, matrix)
-        unclaim_buffer(values)
         return matrix
 
     @classmethod
@@ -2718,8 +2922,7 @@ class ss:
         name=None,
         **opts,
     ):
-        """
-        GrB_Matrix_build_XXX and GxB_Matrix_build_Scalar.
+        """GrB_Matrix_build_XXX and GxB_Matrix_build_Scalar.
 
         Create a new Matrix from indices and values in coordinate format.
 
@@ -2753,6 +2956,7 @@ class ss:
         Returns
         -------
         Matrix
+
         """
         return cls._import_coo(
             rows=rows,
@@ -2791,8 +2995,7 @@ class ss:
         name=None,
         **opts,
     ):
-        """
-        GrB_Matrix_build_XXX and GxB_Matrix_build_Scalar.
+        """GrB_Matrix_build_XXX and GxB_Matrix_build_Scalar.
 
         ``pack_coo`` is like ``import_coo`` except it "packs" data into an
         existing Matrix.  This is the opposite of ``unpack("coo")``
@@ -2904,8 +3107,7 @@ class ss:
         name=None,
         **opts,
     ):
-        """
-        GxB_Matrix_import_CSR.
+        """GxB_Matrix_import_CSR.
 
         Create a new Matrix from indices and values in coordinate format.
         Rows must be sorted.
@@ -2930,12 +3132,17 @@ class ss:
             memory buffers to GraphBLAS, the arrays must:
                 - be C contiguous
                 - have the correct dtype (uint64 for indptr and row_indices)
-                - own its own data
+                - own its own data, allocated by GraphBLAS (arrays from ``export``,
+                  ``unpack`` and ``suitesparse_graphblas.utils.empty``) or by NumPy's
+                  default allocator (unless suitesparse-graphblas was initialized
+                  with ``memory_manager="c"``)
                 - be writeable
-            If all of these conditions are not met, then the data will be
+            If any of these conditions is not met, then the data will be
             copied and the original array will be unmodified.  If zero copy
             to GraphBLAS is successful, then the array will be modified to be
             read-only and will no longer own the data.
+            With ``secure_import=True`` the data is always copied, so the
+            arrays stay valid if the check fails.
             For "coor", ownership of "rows" will never change.
         dtype : dtype, optional
             dtype of the new Matrix.
@@ -2949,6 +3156,7 @@ class ss:
         Returns
         -------
         Matrix
+
         """
         return cls._import_coor(
             rows=rows,
@@ -2987,8 +3195,7 @@ class ss:
         name=None,
         **opts,
     ):
-        """
-        GxB_Matrix_pack_CSR.
+        """GxB_Matrix_pack_CSR.
 
         ``pack_coor`` is like ``import_coor`` except it "packs" data into an
         existing Matrix.  This is the opposite of ``unpack("coor")``
@@ -3036,7 +3243,7 @@ class ss:
             raise ValueError(f"Invalid format: {format!r}.  Must be None or 'coor'.")
         if not sorted_rows:
             raise ValueError("sorted_rows must be True when importing 'coor' format")
-        indptr = indices_to_indptr(rows, nrows + 1)
+        indptr = _coo_indptr(rows, nrows, "rows", "nrows")
         return cls._import_csr(
             nrows=nrows,
             ncols=ncols,
@@ -3073,8 +3280,7 @@ class ss:
         name=None,
         **opts,
     ):
-        """
-        GxB_Matrix_import_CSC.
+        """GxB_Matrix_import_CSC.
 
         Create a new Matrix from indices and values in coordinate format.
         Rows must be sorted.
@@ -3099,12 +3305,17 @@ class ss:
             memory buffers to GraphBLAS, the arrays must:
                 - be C contiguous
                 - have the correct dtype (uint64 for indptr and row_indices)
-                - own its own data
+                - own its own data, allocated by GraphBLAS (arrays from ``export``,
+                  ``unpack`` and ``suitesparse_graphblas.utils.empty``) or by NumPy's
+                  default allocator (unless suitesparse-graphblas was initialized
+                  with ``memory_manager="c"``)
                 - be writeable
-            If all of these conditions are not met, then the data will be
+            If any of these conditions is not met, then the data will be
             copied and the original array will be unmodified.  If zero copy
             to GraphBLAS is successful, then the array will be modified to be
             read-only and will no longer own the data.
+            With ``secure_import=True`` the data is always copied, so the
+            arrays stay valid if the check fails.
             For "cooc", ownership of "cols" will never change.
         dtype : dtype, optional
             dtype of the new Matrix.
@@ -3118,6 +3329,7 @@ class ss:
         Returns
         -------
         Matrix
+
         """
         return cls._import_cooc(
             rows=rows,
@@ -3156,8 +3368,7 @@ class ss:
         name=None,
         **opts,
     ):
-        """
-        GxB_Matrix_pack_CSC.
+        """GxB_Matrix_pack_CSC.
 
         ``pack_cooc`` is like ``import_cooc`` except it "packs" data into an
         existing Matrix.  This is the opposite of ``unpack("cooc")``
@@ -3205,7 +3416,7 @@ class ss:
             raise ValueError(f"Invalid format: {format!r}.  Must be None or 'cooc'.")
         if not sorted_cols:
             raise ValueError("sorted_cols must be True when importing 'cooc' format")
-        indptr = indices_to_indptr(cols, ncols + 1)
+        indptr = _coo_indptr(cols, ncols, "cols", "ncols")
         return cls._import_csc(
             nrows=nrows,
             ncols=ncols,
@@ -3258,8 +3469,7 @@ class ss:
         nvals=None,  # optional
         **opts,
     ):
-        """
-        GxB_Matrix_import_xxx.
+        """GxB_Matrix_import_xxx.
 
         Dispatch to appropriate import method inferred from inputs.
         See the other import functions and ``Matrix.ss.export`` for details.
@@ -3287,6 +3497,7 @@ class ss:
 
         >>> pieces = A.ss.export()
         >>> A2 = Matrix.ss.import_any(**pieces)
+
         """
         return cls._import_any(
             values=values,
@@ -3356,8 +3567,7 @@ class ss:
         name=None,
         **opts,
     ):
-        """
-        GxB_Matrix_pack_xxx.
+        """GxB_Matrix_pack_xxx.
 
         ``pack_any`` is like ``import_any`` except it "packs" data into an
         existing Matrix.  This is the opposite of ``unpack()``
@@ -3671,8 +3881,10 @@ class ss:
     def unpack_hyperhash(self, *, compute=False, name=None, **opts):
         """Unpacks the hyper_hash of a hypersparse matrix if possible.
 
-        Will return None if the matrix is not hypersparse or if the hash is not computed.
-        Use ``compute=True`` to compute the hyper_hash if the input is hypersparse.
+        Will return None if the matrix is not hypersparse, if the hash is not computed,
+        or if the hash is not needed. Use ``compute=True`` to try to compute the hyper_hash
+        if the input is hypersparse. The hyper_hash is optional in SuiteSparse:GraphBLAS,
+        so it may not be computed even with ``compute=True``.
 
         Use ``pack_hyperhash`` to move a hyper_hash matrix that was previously unpacked
         back into a matrix.
@@ -3714,6 +3926,7 @@ class ss:
         Returns
         -------
         Matrix
+
         """
         order = get_order(order)
         parent = self._parent
@@ -3742,6 +3955,7 @@ class ss:
         See Also
         --------
         Vector.ss.reshape : copy a Vector to a Matrix.
+
         """
         rv = self.reshape(-1, 1, order=order, name=name, **opts)
         return rv._as_vector()
@@ -3778,6 +3992,7 @@ class ss:
         --------
         Matrix.ss.flatten : flatten a Matrix into a Vector.
         Vector.ss.reshape : copy a Vector to a Matrix.
+
         """
         from ..matrix import Matrix
 
@@ -3832,6 +4047,7 @@ class ss:
             The number of elements to choose from each row
 
         **THIS API IS EXPERIMENTAL AND MAY CHANGE**
+
         """
         # TODO: largest, smallest, random_weighted
         order = get_order(order)
@@ -4028,6 +4244,7 @@ class ss:
         See Also
         --------
         Matrix.ss.compactify
+
         """
         from ..matrix import Matrix
 
@@ -4073,10 +4290,10 @@ class ss:
             - "lz4hc": LZ4 compression that allows the compression level (1-9) to be set.
               Low compression level (1) is faster, high (9) is more compact.  Default is 9.
             - "zstd": ZSTD compression, which allows compression level (1-19) to be set.
-              Low compression level (1) is faster, high (19) is more compact.  Default is 19.
+              Low compression level (1) is faster, high (19) is more compact.  Default is 1.
             - "none" or None: no compression
-        level : int [1-9], optional
-            The compression level, between 1 to 9, to use with "lz4hc" and "zstd" compression.
+        level : int, optional
+            The compression level to use with "lz4hc" (1-9) and "zstd" (1-19) compression.
             Level 1 is the fastest and largest, and is the default for "zstd" compression.
             Level 9 is the default when using "lz4hc" compression.
         nthreads : int, optional
@@ -4089,11 +4306,36 @@ class ss:
         This method is intended to support all serialization options from SuiteSparse:GraphBLAS.
 
         *Warning*: Behavior of serializing UDTs is experimental and may change in a future release.
+
         """
         desc = get_descriptor(compression=compression, compression_level=level, **opts)
         blob_handle = ffi_new("void**")
         blob_size_handle = ffi_new("GrB_Index*")
         parent = self._parent
+        if parent.dtype._is_udt:
+            # Get the name from the dtype and set it to the name of the matrix so we can
+            # recreate the UDT. This is a bit hacky and we should restore the original name.
+            # First get the size of name.
+            dtype_size = ffi_new("size_t*")
+            status = lib.GrB_Type_get_SIZE(parent.dtype.gb_obj[0], dtype_size, lib.GrB_NAME)
+            check_status_carg(status, "Type", parent.dtype.gb_obj[0])
+            if dtype_size[0] >= lib.GxB_MAX_NAME_LEN:
+                # The dtype name is too long to store in the blob (GxB_Serialized_get_SIZE
+                # crashes on a name of GxB_MAX_NAME_LEN or more). For named UDTs, use the short
+                # registered name instead; anonymous UDTs cannot round-trip without dtype=.
+                if not parent.dtype._is_anonymous:
+                    val_obj = ffi.new("char[]", parent.dtype.name.encode())
+                    status = lib.GrB_Matrix_set_String(parent._carg, val_obj, lib.GrB_NAME)
+                    check_status_carg(status, "Matrix", parent._carg)
+            else:
+                # Then get the name
+                dtype_char = ffi_new(f"char[{dtype_size[0]}]")
+                status = lib.GrB_Type_get_String(parent.dtype.gb_obj[0], dtype_char, lib.GrB_NAME)
+                check_status_carg(status, "Type", parent.dtype.gb_obj[0])
+                # Then set the name
+                status = lib.GrB_Matrix_set_String(parent._carg, dtype_char, lib.GrB_NAME)
+                check_status_carg(status, "Matrix", parent._carg)
+
         check_status(
             lib.GxB_Matrix_serialize(
                 blob_handle,
@@ -4128,24 +4370,15 @@ class ss:
         nthreads : int, optional
             The maximum number of threads to use when deserializing.
             None, 0 or negative nthreads means to use the default number of threads.
+
         """
         if isinstance(data, np.ndarray):
             data = ints_to_numpy_buffer(data, np.uint8)
         else:
             data = np.frombuffer(data, np.uint8)
         data_obj = ffi.from_buffer("void*", data)
-        # Get the dtype name first
         if dtype is None:
-            cname = ffi_new(f"char[{lib.GxB_MAX_NAME_LEN}]")
-            info = lib.GxB_deserialize_type_name(
-                cname,
-                data_obj,
-                data.nbytes,
-            )
-            if info != lib.GrB_SUCCESS:
-                raise _error_code_lookup[info]("Matrix deserialize failed to get the dtype name")
-            dtype_name = b"".join(itertools.takewhile(b"\x00".__ne__, cname)).decode()
-            dtype = _string_to_dtype(dtype_name)
+            dtype = _resolve_serialized_dtype(data_obj, data.nbytes, "Matrix")
         else:
             dtype = lookup_dtype(dtype)
         desc = get_descriptor(**opts)
@@ -4397,16 +4630,36 @@ def issorted(arr):  # pragma: no cover (numba)
 
 @njit
 def indices_to_indptr(indices, size):  # pragma: no cover (numba)
-    """Calculate the indptr for e.g. CSR from sorted COO rows."""
+    """Calculate the indptr, e.g. for CSR, from uint64 COO rows, each below ``size - 1``.
+
+    Each row's count goes at ``indptr[row + 1]``, then a running sum makes the offsets,
+    so every empty row, wherever it is, gets an empty range.
+    """
     indptr = np.zeros(size, dtype=indices.dtype)
-    index = np.uint64(0)
     one = np.uint64(1)
     for i in range(indices.size):
-        row = indices[i]
-        if row != index:
-            indptr[index + one] = i
-            index = row
-    indptr[index + one] = indices.size
+        indptr[indices[i] + one] += one
+    for i in range(1, size):
+        indptr[i] += indptr[i - 1]
+    return indptr
+
+
+def _coo_indptr(indices, size, name, size_name):
+    """Return the CSR (or CSC) indptr, of length ``size + 1``, for sorted COO rows (or columns)."""
+    # Read 2-D indices as a flat buffer, as other imports do. The kernel would index
+    # a 2-D array by its rows, past the end of its first axis.
+    indices = ints_to_numpy_buffer(indices, np.uint64, name=name).ravel()
+    # indices_to_indptr writes at each index + 1, with no bounds check under Numba
+    if indices.size > 0 and (biggest := indices.max()) >= size:
+        raise IndexOutOfBound(f"{name} must be less than {size_name}, {size}; got {biggest}")
+    if _has_numba:
+        return indices_to_indptr(indices, size + 1)
+    # Without Numba the kernel's loops run in Python, once per entry and once per row.
+    # Every index is below size, so it reads the same as int64; counts are never negative.
+    indptr = np.empty(size + 1, np.uint64)
+    indptr[0] = 0
+    counts = np.bincount(indices.view(np.int64), minlength=size)
+    np.cumsum(counts.view(np.uint64), out=indptr[1:])
     return indptr
 
 
@@ -4419,4 +4672,7 @@ def indptr_to_indices(indptr):  # pragma: no cover (numba)
     return indices
 
 
+# Imported last, so this module can be the first one imported: each leads back here
+# for names defined above (core.scalar through core.vector and vector.py).
+from ..scalar import Scalar, _as_scalar, _scalar_index  # noqa: E402 isort:skip
 from .prefix_scan import prefix_scan  # noqa: E402 isort:skip

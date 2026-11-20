@@ -3,7 +3,6 @@
 from ..core import _supports_udfs
 
 _delayed = {}
-_deprecated = {}
 _udfs = {
     # Used by aggregators
     "max_absfirst",
@@ -27,30 +26,17 @@ _udfs = {
 
 
 def __dir__():
-    return globals().keys() | _delayed.keys() | _deprecated.keys() | {"ss"}
+    return globals().keys() | _delayed.keys() | {"ss"}
 
 
 def __getattr__(key):
-    if key in _deprecated:
-        import warnings
-
-        warnings.warn(
-            f"`gb.semiring.{key}` is deprecated; please use `gb.semiring.ss.{key}` instead. "
-            f"`{key}` is specific to SuiteSparse:GraphBLAS. "
-            f"`gb.semiring.{key}` will be removed in version 2023.9.0 or later.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        rv = _deprecated[key]
-        globals()[key] = rv
-        return rv
     if key in _delayed:
         func, kwargs = _delayed.pop(key)
-        if type(kwargs["binaryop"]) is str:
+        if isinstance(kwargs["binaryop"], str):
             from ..binary import from_string
 
             kwargs["binaryop"] = from_string(kwargs["binaryop"])
-        if type(kwargs["monoid"]) is str:
+        if isinstance(kwargs["monoid"], str):
             from ..monoid import from_string
 
             kwargs["monoid"] = from_string(kwargs["monoid"])
@@ -74,7 +60,9 @@ def __getattr__(key):
             f"module {__name__!r} unable to compile UDF for {key!r}; "
             "install numba for UDF support"
         )
-    raise AttributeError(f"module {__name__!r} has no attribute {key!r}")
+    from ..core.utils import _module_attr_error
+
+    raise _module_attr_error(__name__, key, __dir__())
 
 
 from ..core import operator  # noqa: E402 isort:skip

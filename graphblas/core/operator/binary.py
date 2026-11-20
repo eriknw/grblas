@@ -26,52 +26,157 @@ from ...exceptions import UdfParseError, check_status_carg
 from .. import _has_numba, _supports_udfs, ffi, lib
 from ..dtypes import _sample_values
 from ..expr import InfixExprBase
+
+# Not under ``if _has_numba``: ``_compile_udt`` reads it without Numba too
+from ..udt import BUILTIN_UDT_BINARY_OPS as _BUILTIN_UDT_BINARY_OPS
 from .base import (
     _SS_OPERATORS,
     OpBase,
     ParameterizedUdf,
     TypedOpBase,
     _call_op,
-    _deserialize_parameterized,
     _hasop,
 )
 
 if _has_numba:
     import numba
 
-    from .base import _get_udt_wrapper
+    from .udf import (
+        _bool_to_int8,
+        _compile_for_dtype,
+        _compile_udf_for_udt,
+        _finalize_udt_op,
+        _get_udt_wrapper,
+        _resolve_udt_return_type,
+    )
 if _supports_complex:
     from ...dtypes import FC32, FC64
 
 ffi_new = ffi.new
 
 if _has_numba:
-    _udt_mask_cache = {}
 
-    def _udt_mask(dtype):
-        """Create mask to determine which bytes of UDTs to use for equality check."""
-        if dtype in _udt_mask_cache:
-            return _udt_mask_cache[dtype]
-        if dtype.subdtype is not None:
-            mask = _udt_mask(dtype.subdtype[0])
-            N = reduce(mul, dtype.subdtype[1])
-            rv = np.concatenate([mask] * N)
-        elif dtype.names is not None:
-            prev_offset = mask = None
-            masks = []
-            for name in dtype.names:
-                dtype2, offset = dtype.fields[name]
-                if mask is not None:
-                    masks.append(np.pad(mask, (0, offset - prev_offset - mask.size)))
-                mask = _udt_mask(dtype2)
-                prev_offset = offset
-            masks.append(np.pad(mask, (0, dtype.itemsize - prev_offset - mask.size)))
-            rv = np.concatenate(masks)
-        else:
-            rv = np.ones(dtype.itemsize, dtype=bool)
-        # assert rv.size == dtype.itemsize
-        _udt_mask_cache[dtype] = rv
-        return rv
+    def _make_udt_comparison(dtype, dtype2, *, is_eq):
+        """Return ``(wrapper, signature)`` for a cfunc that compares UDT elements with eq or ne.
+
+        Leaves compare as numpy compares them, so NaN is unequal even to itself. A built-in
+        operand is compared with every leaf. Types that do not pair raise ``KeyError``
+        (``_check_udt_pair``). A UDT that is neither a record nor an array, such as
+        text, is compared as one value.
+        """
+        from ..udt import (
+            _check_leaves_compare,
+            _check_udt_pair,
+            _get_udt_info,
+            _iter_record_leaves,
+        )
+        from .udt_codegen import _array_operand_source
+
+        info_x = _get_udt_info(dtype)
+        info_y = _get_udt_info(dtype2)
+        op_name = "eq" if is_eq else "ne"
+        _check_udt_pair(op_name, dtype, dtype2, info_x, info_y)
+        _check_leaves_compare(op_name, dtype, dtype2)
+
+        nt = numba.types
+        cmp_op = "==" if is_eq else "!="
+        join = " and " if is_eq else " or "
+
+        if info_x is None and info_y is None:
+            # Text, a date, or a complex number on a backend without complex types.
+            # The element is one value, compared as numpy compares it (as a record
+            # field of that type is). ``_check_udt_pair`` has checked that both
+            # operands have the same UDT, or are both text of one kind, both dates
+            # or both durations.
+            wrapper = _compile_codegen(
+                f"def wrapper(z_ptr, x_ptr, y_ptr):\n    z_ptr[0] = x_ptr[0] {cmp_op} y_ptr[0]\n",
+                func_name="wrapper",
+                source_label=f"<gb-udt {op_name} {dtype.np_type} {dtype2.np_type}>",
+            )
+            x_ptr_type = nt.CPointer(dtype.numba_type)
+            y_ptr_type = nt.CPointer(dtype2.numba_type)
+            return wrapper, nt.void(nt.CPointer(INT8.numba_type), x_ptr_type, y_ptr_type)
+
+        x_is_scalar = info_x is None
+        y_is_scalar = info_y is None
+        udt_dtype = dtype2 if x_is_scalar else dtype
+        udt_info = info_y if x_is_scalar else info_x
+
+        if udt_info[0] == "array":
+            # Array UDT. An array operand is a flat pointer to its base type, not to
+            # the UDT's numba type, with which ``numba.carray`` would read N
+            # elements of the UDT's size. Each operand gets its own base type, since
+            # two array UDTs can differ in it. A built-in operand is read through
+            # its pointer. The shapes broadcast, as for the arithmetic ops, so eq is
+            # True when every pair of elements numpy would compare is equal.
+            shape_x = None if x_is_scalar else dtype.np_type.subdtype[1]
+            shape_y = None if y_is_scalar else dtype2.np_type.subdtype[1]
+            shape = np.broadcast_shapes(*(s for s in (shape_x, shape_y) if s is not None))
+            N = reduce(mul, shape)
+            x_ptr_type = nt.CPointer(numba.from_dtype(dtype.np_type.base))
+            y_ptr_type = nt.CPointer(numba.from_dtype(dtype2.np_type.base))
+            wrapper_sig = nt.void(nt.CPointer(INT8.numba_type), x_ptr_type, y_ptr_type)
+            ns = {}
+            x_setup, x_ref = _array_operand_source("x", shape_x, shape, ns)
+            y_setup, y_ref = _array_operand_source("y", shape_y, shape, ns)
+            # A loop, not a chain of N terms, whose typing time grows faster than N
+            # (see ``_make_array_wrapper``). It reads every element instead of
+            # stopping at the first that decides, so the compiler can vectorize it;
+            # equal values need every element read anyway.
+            accumulate = "&=" if is_eq else "|="
+            src = (
+                f"def wrapper(z_ptr, x_ptr, y_ptr):\n{x_setup}{y_setup}"
+                f"    z = {is_eq}\n"
+                f"    for i in range({N}):\n"
+                f"        z {accumulate} {x_ref} {cmp_op} {y_ref}\n"
+                f"    z_ptr[0] = z\n"
+            )
+            wrapper = _compile_codegen(
+                src,
+                func_name="wrapper",
+                source_label=f"<gb-udt {op_name} array N={N}>",
+                extra_ns=ns,
+            )
+            return wrapper, wrapper_sig
+
+        # Record UDT, possibly nested: join the leaf comparisons. An array field is
+        # compared element by element with the other operand's field or number, and
+        # reduced to one bool with ``all`` (eq) or ``any`` (ne).
+        np_type = udt_dtype.np_type
+        terms = []
+        for py_path, _c, leaf_dtype in _iter_record_leaves(np_type):
+            x_expr = "x_ptr[0]" if x_is_scalar else f"x[0]{py_path}"
+            y_expr = "y_ptr[0]" if y_is_scalar else f"y[0]{py_path}"
+            if leaf_dtype.subdtype is not None:
+                reducer = ".all()" if is_eq else ".any()"
+                terms.append(f"({x_expr} {cmp_op} {y_expr}){reducer}")
+            else:
+                terms.append(f"({x_expr} {cmp_op} {y_expr})")
+        expr = join.join(terms) if terms else ("True" if is_eq else "False")
+        lines = ["def wrapper(z_ptr, x_ptr, y_ptr):"]
+        if not x_is_scalar:
+            lines.append("    x = numba.carray(x_ptr, 1)")
+        if not y_is_scalar:
+            lines.append("    y = numba.carray(y_ptr, 1)")
+        lines.append(f"    z_ptr[0] = {expr}")
+        src = "\n".join(lines) + "\n"
+        wrapper = _compile_codegen(
+            src,
+            func_name="wrapper",
+            source_label=f"<gb-udt {op_name} record nleaves={len(terms)}>",
+        )
+        x_ptr_type = (
+            nt.CPointer(numba.from_dtype(dtype.np_type))
+            if x_is_scalar
+            else nt.CPointer(dtype.numba_type)
+        )
+        y_ptr_type = (
+            nt.CPointer(numba.from_dtype(dtype2.np_type))
+            if y_is_scalar
+            else nt.CPointer(dtype2.numba_type)
+        )
+        wrapper_sig = nt.void(nt.CPointer(INT8.numba_type), x_ptr_type, y_ptr_type)
+        return wrapper, wrapper_sig
 
 
 class TypedBuiltinBinaryOp(TypedOpBase):
@@ -94,7 +199,7 @@ class TypedBuiltinBinaryOp(TypedOpBase):
                     f">>> {self}(x | y, left_default=0, right_default=0)\n\nwhere x and y "
                     "are Vectors or Matrices, and left_default and right_default are scalars."
                 )
-            return left.left.ewise_union(left.right, self, left_default, right_default)
+            return left._call_left("_ewise_union", self, left_default, right_default, is_infix=True)
         return _call_op(self, left, right)
 
     @property
@@ -127,6 +232,7 @@ class TypedBuiltinBinaryOp(TypedOpBase):
 class TypedUserBinaryOp(TypedOpBase):
     __slots__ = "_monoid"
     opclass = "BinaryOp"
+    _owns_gb_obj = True
 
     def __init__(self, parent, name, type_, return_type, gb_obj, dtype2=None):
         super().__init__(parent, name, type_, return_type, gb_obj, f"{name}_{type_}", dtype2=dtype2)
@@ -200,25 +306,11 @@ class ParameterizedBinaryOp(ParameterizedUdf):
 
     @property
     def commutes_to(self):
-        if type(self._commutes_to) is str:
+        if isinstance(self._commutes_to, str):
             self._commutes_to = BinaryOp._find(self._commutes_to)
         return self._commutes_to
 
     is_commutative = TypedBuiltinBinaryOp.is_commutative
-
-    def __reduce__(self):
-        name = f"binary.{self.name}"
-        if not self._anonymous and name in _STANDARD_OPERATOR_NAMES:
-            return name
-        return (self._deserialize, (self.name, self.func, self._anonymous))
-
-    @staticmethod
-    def _deserialize(name, func, anonymous):
-        if anonymous:
-            return BinaryOp.register_anonymous(func, name, parameterized=True)
-        if (rv := BinaryOp._find(name)) is not None:
-            return rv
-        return BinaryOp.register_new(name, func, parameterized=True)
 
 
 def _floordiv(x, y):
@@ -243,9 +335,49 @@ def _rpow(x, y):
 
 def _isclose(rel_tol=1e-7, abs_tol=0.0):
     def inner(x, y):  # pragma: no cover (numba)
-        return x == y or abs(x - y) <= max(rel_tol * max(abs(x), abs(y)), abs_tol)
+        if x == y:
+            return True
+        # As in math.isclose, an infinity is close only to itself
+        if abs(x) == np.inf or abs(y) == np.inf:
+            return False
+        return _abs_diff(x, y) <= max(rel_tol * max(_magnitude(x), _magnitude(y)), abs_tol)
 
     return inner
+
+
+# Integer arithmetic in Numba wraps: ``x - y`` in int64 or uint64 (Numba widens smaller
+# unsigned types to uint64, so 5 - 6 is 2**64 - 1), and ``abs`` of a signed type's
+# minimum. These helpers are plain Python, which is right for Python ints; the overloads
+# below give Numba's integers versions that do not wrap.
+def _abs_diff(x, y):
+    return abs(x - y)
+
+
+def _magnitude(x):
+    return abs(x)
+
+
+if _has_numba:
+    from numba.extending import overload
+
+    @overload(_abs_diff)
+    def _abs_diff_overload(x, y):
+        if isinstance(x, numba.types.Integer) and x == y:
+
+            def abs_diff(x, y):  # pragma: no cover (numba)
+                # The difference fits in uint64, and both operands convert to it modulo 2**64
+                if x >= y:
+                    return np.uint64(x) - np.uint64(y)
+                return np.uint64(y) - np.uint64(x)
+
+            return abs_diff
+        return lambda x, y: abs(x - y)
+
+    @overload(_magnitude)
+    def _magnitude_overload(x):
+        if isinstance(x, numba.types.Integer):
+            return lambda x: abs(np.float64(x))
+        return lambda x: abs(x)  # noqa: PLW0108 (an overload returns a Python function)
 
 
 _MAX_INT64 = np.iinfo(np.int64).max
@@ -295,12 +427,8 @@ def _pair(x, y):
     return 1  # pragma: no cover (numba)
 
 
-def _first_dtype(op, dtype, dtype2):
-    if dtype._is_udt or dtype2._is_udt:
-        return op._compile_udt(dtype, dtype2)
-
-
-def _second_dtype(op, dtype, dtype2):
+def _udt_dtype(op, dtype, dtype2):
+    """Custom dtype handler that compiles an operator for UDTs on first use."""
     if dtype._is_udt or dtype2._is_udt:
         return op._compile_udt(dtype, dtype2)
 
@@ -309,11 +437,22 @@ def _pair_dtype(op, dtype, dtype2):
     return op[INT64]
 
 
+if _has_numba:
+    from .udt_codegen import (
+        _compile_codegen,
+        _has_jit_set,
+        _maybe_warn_jit_skipped,
+        compile_udt_binary_wrapper,
+        set_jit_c_mixed_on_op,
+        set_jit_c_on_op,
+    )
+
+
 class BinaryOp(OpBase):
     """Takes two inputs and returns one output, possibly of a different data type.
 
     Built-in and registered BinaryOps are located in the ``graphblas.binary`` namespace
-    as well as in the ``graphblas.ops`` combined namespace.
+    as well as in the ``graphblas.op`` combined namespace.
     """
 
     __slots__ = (
@@ -430,22 +569,39 @@ class BinaryOp(OpBase):
     }
 
     @classmethod
-    def _build(cls, name, func, *, is_udt=False, anonymous=False):
+    def _build(cls, name, func, *, is_udt=False, anonymous=False, cache=False):
         if not isinstance(func, FunctionType):
             raise TypeError(f"UDF argument must be a function, not {type(func)}")
         if name is None:
             name = getattr(func, "__name__", "<anonymous_binary>")
         success = False
-        binary_udf = numba.njit(func)
+        # The error model has to be set here, not only on the cfunc wrapper below.
+        # ``.compile(sig)`` further down builds the specialization the wrapper then
+        # reuses, and a Dispatcher keeps one compilation per signature, so the first
+        # compile fixes the model. Set only on the wrapper, ``x // 0`` raises
+        # ZeroDivisionError inside the cfunc, where Numba prints the traceback and
+        # returns, handing GraphBLAS an element it never wrote. The other op classes'
+        # ``_build`` point here.
+        #
+        # ``cache`` is True only for the built-in UDFs, which are module-level
+        # functions; Numba cannot cache a lambda or an interactively defined function
+        # (docs/technical_notes/udfs.rst, "The Numba disk cache").
+        if cache:
+            try:
+                binary_udf = numba.njit(func, error_model="numpy", cache=True)
+            except RuntimeError:
+                # Numba has nowhere to write the cache ("no locator available"), as in
+                # a read-only install whose user has no writable cache directory
+                binary_udf = numba.njit(func, error_model="numpy")
+        else:
+            binary_udf = numba.njit(func, error_model="numpy")
         new_type_obj = cls(name, func, anonymous=anonymous, is_udt=is_udt, numba_func=binary_udf)
         return_types = {}
         nt = numba.types
         if not is_udt:
             for type_ in _sample_values:
                 sig = (type_.numba_type, type_.numba_type)
-                try:
-                    binary_udf.compile(sig)
-                except numba.TypingError:
+                if not _compile_for_dtype(binary_udf, sig):
                     continue
                 ret_type = lookup_dtype(binary_udf.overloads[sig].signature.return_type)
                 if ret_type != type_ and (
@@ -461,11 +617,8 @@ class BinaryOp(OpBase):
                 elif type_ == BOOL and ret_type == INT64 and return_types.get(INT8) == INT8:
                     ret_type = INT8
 
-                # Numba is unable to handle BOOL correctly right now, but we have a workaround
-                # See: https://github.com/numba/numba/issues/5395
-                # We're relying on coercion behaving correctly here
-                input_type = INT8 if type_ == BOOL else type_
-                return_type = INT8 if ret_type == BOOL else ret_type
+                input_type = _bool_to_int8(type_)
+                return_type = _bool_to_int8(ret_type)
 
                 # Build wrapper because GraphBLAS wants pointers and void return
                 wrapper_sig = nt.void(
@@ -495,7 +648,9 @@ class BinaryOp(OpBase):
                     def binary_wrapper(z, x, y):  # pragma: no cover (numba)
                         z[0] = binary_udf(x[0], y[0])
 
-                binary_wrapper = numba.cfunc(wrapper_sig, nopython=True)(binary_wrapper)
+                binary_wrapper = numba.cfunc(wrapper_sig, nopython=True, error_model="numpy")(
+                    binary_wrapper
+                )
                 new_binary = ffi_new("GrB_BinaryOp*")
                 check_status_carg(
                     lib.GrB_BinaryOp_new(
@@ -522,107 +677,105 @@ class BinaryOp(OpBase):
         dtypes = (dtype, dtype2)
         if dtypes in self._udt_types:
             return self._udt_ops[dtypes]
+        from ..udt import _refuse_half
 
-        nt = numba.types
-        if self.name == "eq" and not self._anonymous:
-            # assert dtype.np_type == dtype2.np_type
-            itemsize = dtype.np_type.itemsize
-            mask = _udt_mask(dtype.np_type)
-            ret_type = BOOL
-            wrapper_sig = nt.void(
-                nt.CPointer(INT8.numba_type),
-                nt.CPointer(UINT8.numba_type),
-                nt.CPointer(UINT8.numba_type),
+        _refuse_half(self, dtype, dtype2)
+
+        # Built-in ops lift to UDTs by name. A UDF registered under one of those
+        # names (``BinaryOp.register_anonymous(func, "plus", is_udt=True)``) is
+        # anonymous, and is compiled from its own function below.
+        is_lifted = not self._anonymous and (
+            self.name in _BUILTIN_UDT_BINARY_OPS or self.name in ("eq", "ne")
+        )
+
+        # A lifted op has ``_udt_types``, so a built-in type it lacks (``min["FC64"]``)
+        # comes here too. Raise the KeyError ``OpBase.__getitem__`` raises for one.
+        if (
+            is_lifted
+            and self.name in _BUILTIN_UDT_BINARY_OPS
+            and not dtype._is_udt
+            and not dtype2._is_udt
+        ):
+            raise KeyError(f"{self.name} does not work with {dtype}")
+
+        if is_lifted and self.name in ("eq", "ne") and _has_numba:
+            binary_wrapper, wrapper_sig = _make_udt_comparison(
+                dtype, dtype2, is_eq=(self.name == "eq")
             )
-            # PERF: we can probably make this faster
-            if mask.all():
-
-                def binary_wrapper(z_ptr, x_ptr, y_ptr):  # pragma: no cover (numba)
-                    x = numba.carray(x_ptr, itemsize)
-                    y = numba.carray(y_ptr, itemsize)
-                    # for i in range(itemsize):
-                    #     if x[i] != y[i]:
-                    #         z_ptr[0] = False
-                    #         break
-                    # else:
-                    #     z_ptr[0] = True
-                    z_ptr[0] = (x == y).all()
-
-            else:
-
-                def binary_wrapper(z_ptr, x_ptr, y_ptr):  # pragma: no cover (numba)
-                    x = numba.carray(x_ptr, itemsize)
-                    y = numba.carray(y_ptr, itemsize)
-                    # for i in range(itemsize):
-                    #     if mask[i] and x[i] != y[i]:
-                    #         z_ptr[0] = False
-                    #         break
-                    # else:
-                    #     z_ptr[0] = True
-                    z_ptr[0] = (x[mask] == y[mask]).all()
-
-        elif self.name == "ne" and not self._anonymous:
-            # assert dtype.np_type == dtype2.np_type
-            itemsize = dtype.np_type.itemsize
-            mask = _udt_mask(dtype.np_type)
             ret_type = BOOL
-            wrapper_sig = nt.void(
-                nt.CPointer(INT8.numba_type),
-                nt.CPointer(UINT8.numba_type),
-                nt.CPointer(UINT8.numba_type),
+
+        elif _has_numba and is_lifted:
+            # Generate a wrapper that computes leaf by leaf. This comes before the
+            # ``_numba_func`` branch because ``floordiv`` has a ``_numba_func``, which
+            # Numba cannot compile for records.
+            py_op = _BUILTIN_UDT_BINARY_OPS[self.name]
+            binary_wrapper, wrapper_sig, ret_type = compile_udt_binary_wrapper(
+                self.name, py_op, dtype, dtype2
             )
-            if mask.all():
-
-                def binary_wrapper(z_ptr, x_ptr, y_ptr):  # pragma: no cover (numba)
-                    x = numba.carray(x_ptr, itemsize)
-                    y = numba.carray(y_ptr, itemsize)
-                    # for i in range(itemsize):
-                    #     if x[i] != y[i]:
-                    #         z_ptr[0] = True
-                    #         break
-                    # else:
-                    #     z_ptr[0] = False
-                    z_ptr[0] = (x != y).any()
-
-            else:
-
-                def binary_wrapper(z_ptr, x_ptr, y_ptr):  # pragma: no cover (numba)
-                    x = numba.carray(x_ptr, itemsize)
-                    y = numba.carray(y_ptr, itemsize)
-                    # for i in range(itemsize):
-                    #     if mask[i] and x[i] != y[i]:
-                    #         z_ptr[0] = True
-                    #         break
-                    # else:
-                    #     z_ptr[0] = False
-                    z_ptr[0] = (x[mask] != y[mask]).any()
-
+        elif self._numba_func is None:
+            raise KeyError(f"{self.name} does not work with {dtypes} types")
         else:
             numba_func = self._numba_func
             sig = (dtype.numba_type, dtype2.numba_type)
-            numba_func.compile(sig)  # Should we catch and give additional error message?
-            ret_type = lookup_dtype(numba_func.overloads[sig].signature.return_type)
-            binary_wrapper, wrapper_sig = _get_udt_wrapper(numba_func, ret_type, dtype, dtype2)
+            _compile_udf_for_udt(
+                numba_func, sig, op_kind="binary", op_name=self.name, dtypes=(dtype, dtype2)
+            )
+            numba_ret_type = numba_func.overloads[sig].signature.return_type
+            ret_type = _resolve_udt_return_type(numba_ret_type, dtype, dtype2)
+            binary_wrapper, wrapper_sig = _get_udt_wrapper(
+                numba_func, ret_type, dtype, dtype2, numba_ret_type=numba_ret_type
+            )
 
-        binary_wrapper = numba.cfunc(wrapper_sig, nopython=True)(binary_wrapper)
-        new_binary = ffi_new("GrB_BinaryOp*")
-        check_status_carg(
-            lib.GrB_BinaryOp_new(
-                new_binary, binary_wrapper.cffi, ret_type._carg, dtype._carg, dtype2._carg
-            ),
-            "BinaryOp",
-            new_binary[0],
+        op = _finalize_udt_op(
+            self, dtype, dtype2, ret_type, binary_wrapper, wrapper_sig, TypedUserBinaryOp
         )
-        op = TypedUserBinaryOp(
-            self,
-            self.name,
-            dtype,
-            ret_type,
-            new_binary[0],
-            dtype2=dtype2,
-        )
-        self._udt_types[dtypes] = ret_type
-        self._udt_ops[dtypes] = op
+        # Give a lifted op a C definition for the JIT. When x and y have one type, and
+        # an arithmetic op's result has it too, the definition uses that type
+        # (``set_jit_c_on_op``, or ``set_jit_c_comparison_on_op`` for eq and ne).
+        # Otherwise an arithmetic op gets a definition with a C type for each of z, x
+        # and y, when there is one (``set_jit_c_mixed_on_op``), and eq and ne get none.
+        # ``_has_jit_set`` is False on the vanilla backend.
+        if is_lifted and self.name in _BUILTIN_UDT_BINARY_OPS:
+            is_jittable = ret_type == dtype
+        else:
+            is_jittable = is_lifted
+        if _has_numba and _has_jit_set and dtype == dtype2 and is_jittable:
+            if self.name in _BUILTIN_UDT_BINARY_OPS:
+                op._jit_c_info = set_jit_c_on_op(
+                    op.gb_obj,
+                    self.name,
+                    _BUILTIN_UDT_BINARY_OPS[self.name],
+                    dtype,
+                    lib.GrB_BinaryOp_set_String,
+                    arity=2,
+                )
+            else:
+                # eq and ne return BOOL, not the UDT; their definition compares leaf by leaf
+                from .udt_codegen import set_jit_c_comparison_on_op
+
+                op._jit_c_info = set_jit_c_comparison_on_op(
+                    op.gb_obj,
+                    self.name,
+                    dtype,
+                    lib.GrB_BinaryOp_set_String,
+                    is_eq=(self.name == "eq"),
+                )
+            _maybe_warn_jit_skipped(op._jit_c_info, self.name, dtype.name)
+        elif _has_numba and _has_jit_set and is_lifted and self.name in _BUILTIN_UDT_BINARY_OPS:
+            # No NoJITWarning if this gives no definition, as documented in
+            # docs/technical_notes/jit.rst ("When a lifted operator runs without the JIT")
+            from ..udt import _udt_op_types
+
+            _, input_types = _udt_op_types(self.name, dtype, dtype2)
+            op._jit_c_info = set_jit_c_mixed_on_op(
+                op.gb_obj,
+                self.name,
+                _BUILTIN_UDT_BINARY_OPS[self.name],
+                dtype,
+                dtype2,
+                ret_type,
+                input_types,
+            )
         return op
 
     @classmethod
@@ -658,6 +811,7 @@ class BinaryOp(OpBase):
         Returns
         -------
         BinaryOp or ParameterizedBinaryOp
+
         """
         cls._check_supports_udf("register_anonymous")
         if parameterized:
@@ -665,7 +819,9 @@ class BinaryOp(OpBase):
         return cls._build(name, func, anonymous=True, is_udt=is_udt)
 
     @classmethod
-    def register_new(cls, name, func, *, parameterized=False, is_udt=False, lazy=False):
+    def register_new(
+        cls, name, func, *, parameterized=False, is_udt=False, lazy=False, _cache=False
+    ):
         """Register a new BinaryOp and save it to ``graphblas.binary`` namespace.
 
         Parameters
@@ -713,26 +869,38 @@ class BinaryOp(OpBase):
         >>> dir(gb.binary)
         [..., 'max_zero', ...]
 
-        This is how ``gb.binary.isclose`` is defined:
+        ``gb.binary.isclose`` is defined like this, except that it computes ``x - y``
+        and ``abs(x)`` for integers without wrapping:
 
         >>> def user_isclose(rel_tol=1e-7, abs_tol=0.0):
         >>>     def inner(x, y):
-        >>>         return x == y or abs(x - y) <= max(rel_tol * max(abs(x), abs(y)), abs_tol)
+        >>>         if x == y:
+        >>>             return True
+        >>>         if abs(x) == np.inf or abs(y) == np.inf:
+        >>>             return False
+        >>>         return abs(x - y) <= max(rel_tol * max(abs(x), abs(y)), abs_tol)
         >>>     return inner
         >>> gb.binary.register_new("user_isclose", user_isclose, parameterized=True)
+
         """
         cls._check_supports_udf("register_new")
         module, funcname = cls._remove_nesting(name)
         if lazy:
             module._delayed[funcname] = (
                 cls.register_new,
-                {"name": name, "func": func, "parameterized": parameterized},
+                {
+                    "name": name,
+                    "func": func,
+                    "parameterized": parameterized,
+                    "is_udt": is_udt,
+                    "_cache": _cache,
+                },
             )
         elif parameterized:
             binary_op = ParameterizedBinaryOp(name, func, is_udt=is_udt)
             setattr(module, funcname, binary_op)
         else:
-            binary_op = cls._build(name, func, is_udt=is_udt)
+            binary_op = cls._build(name, func, is_udt=is_udt, cache=_cache)
             setattr(module, funcname, binary_op)
         # Also save it to `graphblas.op` if not yet defined
         opmodule, funcname = cls._remove_nesting(name, module=op, modname="op", strict=False)
@@ -785,13 +953,19 @@ class BinaryOp(OpBase):
         if _supports_udfs:
             # Add floordiv
             # cdiv truncates towards 0, while floordiv truncates towards -inf
-            BinaryOp.register_new("floordiv", _floordiv, lazy=True)  # cast to integer
-            BinaryOp.register_new("rfloordiv", _rfloordiv, lazy=True)  # cast to integer
+            # ``_cache=True`` saves Numba's compiled code for these UDFs on disk, so
+            # later processes load it instead of compiling. A warm cache cuts about 20%
+            # from the first use of one op, and about 45% when several are used; the
+            # per-process LLVM setup and linking are not cached. See ``_build``.
+            BinaryOp.register_new("floordiv", _floordiv, lazy=True, _cache=True)  # cast to integer
+            BinaryOp.register_new(
+                "rfloordiv", _rfloordiv, lazy=True, _cache=True
+            )  # cast to integer
 
             # For aggregators
-            BinaryOp.register_new("absfirst", _absfirst, lazy=True)
-            BinaryOp.register_new("abssecond", _abssecond, lazy=True)
-            BinaryOp.register_new("rpow", _rpow, lazy=True)
+            BinaryOp.register_new("absfirst", _absfirst, lazy=True, _cache=True)
+            BinaryOp.register_new("abssecond", _abssecond, lazy=True, _cache=True)
+            BinaryOp.register_new("rpow", _rpow, lazy=True, _cache=True)
 
             # For algorithms
             binary._delayed["binom"] = (_register_binom, {})  # Lazy with custom creation
@@ -851,10 +1025,12 @@ class BinaryOp(OpBase):
             )
         for names, *types in name_types:
             for name in names:
-                if name in _SS_OPERATORS:
-                    cur_op = binary._deprecated[name]
-                else:
+                if name not in _SS_OPERATORS:
                     cur_op = getattr(binary, name)
+                elif backend == "suitesparse":
+                    cur_op = getattr(binary.ss, name)
+                else:
+                    continue
                 for input_types, target_type in types:
                     typed_op = cur_op._typed_ops[target_type]
                     output_type = cur_op.types[target_type]
@@ -869,23 +1045,25 @@ class BinaryOp(OpBase):
         # Fill in commutes info
         for left_name, right_name in cls._commutes.items():
             if left_name in _SS_OPERATORS:
-                left = binary._deprecated[left_name]
+                if backend != "suitesparse":
+                    continue
+                left = getattr(binary.ss, left_name)
             else:
                 left = getattr(binary, left_name)
-            if backend == "suitesparse" and right_name in _SS_OPERATORS:
+            if right_name in _SS_OPERATORS:
                 left._commutes_to = f"ss.{right_name}"
             else:
                 left._commutes_to = right_name
             if right_name not in binary._delayed:
                 if right_name in _SS_OPERATORS:
-                    right = binary._deprecated[right_name]
+                    right = getattr(binary.ss, right_name)
                 elif _supports_udfs:
                     right = getattr(binary, right_name)
                 else:
                     right = getattr(binary, right_name, None)
                     if right is None:
                         continue
-                if backend == "suitesparse" and left_name in _SS_OPERATORS:
+                if left_name in _SS_OPERATORS:
                     right._commutes_to = f"ss.{left_name}"
                 else:
                     right._commutes_to = left_name
@@ -897,40 +1075,36 @@ class BinaryOp(OpBase):
                 if cur_op is None:
                     continue
             cur_op._commutes_to = name
-        for left_name, right_name in cls._commutes_to_in_semiring.items():
-            if left_name in _SS_OPERATORS:
-                left = binary._deprecated[left_name]
-            else:  # pragma: no cover (safety)
-                left = getattr(binary, left_name)
-            if right_name in _SS_OPERATORS:
-                right = binary._deprecated[right_name]
-            else:  # pragma: no cover (safety)
-                right = getattr(binary, right_name)
-            left._semiring_commutes_to = right
-            right._semiring_commutes_to = left
-        # Allow some functions to work on UDTs
+        # These are all SuiteSparse-specific positional ops
+        if backend == "suitesparse":
+            for left_name, right_name in cls._commutes_to_in_semiring.items():
+                left = getattr(binary.ss, left_name)
+                right = getattr(binary.ss, right_name)
+                left._semiring_commutes_to = right
+                right._semiring_commutes_to = left
+        # ``any`` runs ``_second``, so a reduce with ``monoid.any`` on a UDT returns one
+        # of the elements. With ``_first`` it would return the identity it starts from.
         for binop, func in [
             (binary.first, _first),
             (binary.second, _second),
             (binary.pair, _pair),
-            (binary.any, _first),
+            (binary.any, _second),
         ]:
             binop.orig_func = func
-            if _has_numba:
-                binop._numba_func = numba.njit(func)
-            else:
-                binop._numba_func = None
+            binop._numba_func = numba.njit(func, error_model="numpy") if _has_numba else None
             binop._udt_types = {}
             binop._udt_ops = {}
-        binary.any._numba_func = binary.first._numba_func
+        binary.any._numba_func = binary.second._numba_func
+        binary.first._custom_dtype = _udt_dtype
+        binary.second._custom_dtype = _udt_dtype
+        binary.pair._custom_dtype = _pair_dtype
+        # eq and ne compare a UDT leaf by leaf (``_make_udt_comparison``), so NaN is
+        # unequal to itself, where a comparison of the bytes would find it equal
         binary.eq._udt_types = {}
         binary.eq._udt_ops = {}
         binary.ne._udt_types = {}
         binary.ne._udt_ops = {}
-        # Set custom dtype handling
-        binary.first._custom_dtype = _first_dtype
-        binary.second._custom_dtype = _second_dtype
-        binary.pair._custom_dtype = _pair_dtype
+        # The arithmetic ops that lift to UDTs are set up in ``__init__``, not here
         cls._initialized = True
 
     def __init__(
@@ -955,15 +1129,15 @@ class BinaryOp(OpBase):
         if is_udt:
             self._udt_types = {}  # {(dtype, dtype): DataType}
             self._udt_ops = {}  # {(dtype, dtype): TypedUserBinaryOp}
-
-    def __reduce__(self):
-        if self._anonymous:
-            if hasattr(self.orig_func, "_parameterized_info"):
-                return (_deserialize_parameterized, self.orig_func._parameterized_info)
-            return (self.register_anonymous, (self.orig_func, self.name))
-        if (name := f"binary.{self.name}") in _STANDARD_OPERATOR_NAMES:
-            return name
-        return (self._deserialize, (self.name, self.orig_func))
+        elif _has_numba and not anonymous and name in _BUILTIN_UDT_BINARY_OPS:
+            # A built-in arithmetic op lifts to UDTs. This is set up here, not in
+            # ``_initialize``, where ``getattr(binary, name)`` would make the lazily
+            # registered UDFs, such as ``floordiv``, compile with Numba at import
+            # (about a second). An anonymous op with a built-in's name is a user's op,
+            # which does not lift.
+            self._udt_types = {}
+            self._udt_ops = {}
+            self._custom_dtype = _udt_dtype
 
     __call__ = TypedBuiltinBinaryOp.__call__
     is_commutative = TypedBuiltinBinaryOp.is_commutative
@@ -976,3 +1150,6 @@ class BinaryOp(OpBase):
 
             self._monoid = Monoid._find(self.name)
         return self._monoid
+
+
+ParameterizedBinaryOp._op_class = BinaryOp

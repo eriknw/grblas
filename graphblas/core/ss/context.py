@@ -2,27 +2,21 @@ import threading
 
 from ...exceptions import InvalidValue, check_status, check_status_carg
 from .. import ffi, lib
-from . import _IS_SSGB7
 from .config import BaseConfig
 
 ffi_new = ffi.new
-if _IS_SSGB7:
-    # Context was introduced in SuiteSparse:GraphBLAS 8.0
-    import suitesparse_graphblas as ssgb
-
-    raise ImportError(
-        "Context was added to SuiteSparse:GraphBLAS in version 8; "
-        f"current version is {ssgb.__version__}"
-    )
 
 
 class Context(BaseConfig):
     _context_keys = {"chunk", "gpu_id", "nthreads"}
     _options = {
         "chunk": (lib.GxB_CONTEXT_CHUNK, "double"),
-        "gpu_id": (lib.GxB_CONTEXT_GPU_ID, "int"),
         "nthreads": (lib.GxB_CONTEXT_NTHREADS, "int"),
     }
+    # GxB_CONTEXT_GPU_ID existed in SS:GraphBLAS <=10.1 as a scalar int.
+    # It was renamed to GxB_CONTEXT_GPU_IDS in 10.2 and changed to a list type.
+    if hasattr(lib, "GxB_CONTEXT_GPU_ID"):
+        _options["gpu_id"] = (lib.GxB_CONTEXT_GPU_ID, "int")
     _defaults = {
         "nthreads": 0,
         "chunk": 0,
@@ -30,22 +24,24 @@ class Context(BaseConfig):
     }
 
     def __init__(self, engage=True, *, stack=True, nthreads=None, chunk=None, gpu_id=None):
-        super().__init__()
+        # Set before super().__init__(), which fixes the allowed attributes (see BaseConfig).
         self.gb_obj = ffi_new("GxB_Context*")
         check_status_carg(lib.GxB_Context_new(self.gb_obj), "Context", self.gb_obj[0])
+        self._prev_context = None
+        super().__init__()
         if stack:
             context = threadlocal.context
             self["nthreads"] = context["nthreads"] if nthreads is None else nthreads
             self["chunk"] = context["chunk"] if chunk is None else chunk
-            self["gpu_id"] = context["gpu_id"] if gpu_id is None else gpu_id
+            if "gpu_id" in self._options:
+                self["gpu_id"] = context["gpu_id"] if gpu_id is None else gpu_id
         else:
             if nthreads is not None:
                 self["nthreads"] = nthreads
             if chunk is not None:
                 self["chunk"] = chunk
-            if gpu_id is not None:
+            if gpu_id is not None and "gpu_id" in self._options:
                 self["gpu_id"] = gpu_id
-        self._prev_context = None
         if engage:
             self.engage()
 
@@ -66,7 +62,7 @@ class Context(BaseConfig):
             nthreads = self["nthreads"]
         if chunk is None:
             chunk = self["chunk"]
-        if gpu_id is None:
+        if gpu_id is None and "gpu_id" in self._options:
             gpu_id = self["gpu_id"]
         return type(self)(engage, stack=False, nthreads=nthreads, chunk=chunk, gpu_id=gpu_id)
 
@@ -111,6 +107,7 @@ class Context(BaseConfig):
 
     def __enter__(self):
         self.engage()
+        return self
 
     def __exit__(self, exc_type, exc, exc_tb):
         self.disengage()

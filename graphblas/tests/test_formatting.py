@@ -9,7 +9,6 @@ from .conftest import autocompute
 
 from graphblas import Matrix, Scalar, Vector  # isort:skip (for dask-graphblas)
 
-
 try:
     import pandas as pd
 except ImportError:  # pragma: no cover (import)
@@ -80,6 +79,16 @@ def repr_printer(x, name="", indent=4):
 
 def html_printer(x, name="", indent=4):
     return _printer(repr_html(x), name, "repr_html", indent)
+
+
+@pytest.fixture(autouse=True)
+def _stable_repr_width(monkeypatch):
+    """Set the terminal width to the 80 columns that the expected reprs assume.
+
+    pandas fits Matrix and Vector reprs to the terminal width; see the ``COLUMNS``
+    comment in conftest.py.
+    """
+    monkeypatch.setenv("COLUMNS", "80")
 
 
 @pytest.fixture
@@ -4001,6 +4010,64 @@ def test_infix_expr_repr(A, B, v):
 
 
 @pytest.mark.skipif("not pd")
+def test_scalar_infix_expr_repr_literal():
+    # A literal shows its value and its own type, as it has no dtype until an op types it
+    s = Scalar.from_value(5, dtype=dtypes.INT8, name="s_1")
+    repr_printer(s & 1, "s & 1")
+    assert repr(s & 1) == (
+        "gb.ScalarEwiseMultExpr  left_dtype  right_dtype\n"
+        "s_1 & 1                       INT8          int\n"
+        "\n"
+        "Do op(expr) to create a ScalarExpression for ewise_mult.\n"
+        "For example: times(s_1 & 1)"
+    )
+    repr_printer(0.5 | s, "0.5 | s")
+    assert repr(0.5 | s) == (
+        "gb.ScalarEwiseAddExpr  left_dtype  right_dtype\n"
+        "0.5 | s_1                   float         INT8\n"
+        "\n"
+        "Do op(expr) to create a ScalarExpression for ewise_add.\n"
+        "For example: plus(0.5 | s_1)"
+    )
+    html = repr_html(s & 1)
+    assert "<pre>s<sub>1</sub> & 1</pre>" in html
+    assert "<td>INT8</td>\n    <td>int</td>" in html
+
+
+@autocompute
+def test_scalar_infix_expr_repr_auto():
+    if not pd:  # pragma: no cover (import)
+        pytest.skip("needs pandas")
+    # As for Vector, only BOOL `x & y` and `x | y` compute without an op, to show the result
+    s = Scalar.from_value(5, dtype=dtypes.INT8, name="s_1")
+    repr_printer(s & s, "s & s")
+    assert repr(s & s) == (
+        "gb.ScalarEwiseMultExpr  left_dtype  right_dtype\n"
+        "s_1 & s_1                     INT8         INT8\n"
+        "\n"
+        "Do op(expr) to create a ScalarExpression for ewise_mult.\n"
+        "For example: times(s_1 & s_1)"
+    )
+    assert "Result" not in repr(s | 1)
+    assert '<div class="gb-scalar">' not in repr_html(s & s)
+    t = Scalar.from_value(True, name="t")
+    repr_printer(t & True, "t & True")
+    assert repr(t & True) == (
+        "gb.ScalarEwiseMultExpr  left_dtype  right_dtype\n"
+        "t & True                      BOOL         bool\n"
+        "\n"
+        '"Result"   value  dtype\n'
+        "gb.Scalar   True   BOOL\n"
+        "\n"
+        "Do op(expr) to create a ScalarExpression for ewise_mult.\n"
+        "For example: times(t & True)"
+    )
+    html = repr_html(False | t)
+    assert '<div class="gb-scalar">' in html
+    assert "<td>True</td>\n    <td>BOOL</td>" in html
+
+
+@pytest.mark.skipif("not pd")
 def test_inner_outer_repr_html(v):
     html_printer(v.inner(v), "v.inner(v)")
     assert repr_html(v.inner(v)) == (
@@ -5022,7 +5089,11 @@ def test_empty():
 
 @pytest.mark.skipif("not pd")
 def test_vector_as_matrix():
-    v = Vector.from_coo([1], [2], name="v_A")
+    # Built iso with build_scalar, since the repr below names the format and
+    # from_coo with equal values is not iso on SuiteSparse 10.5 (see
+    # ``_iso_vector`` in test_ss_utils.py)
+    v = Vector(int, 2, name="v_A")
+    v.ss.build_scalar([1], 2)
     A = v._as_matrix()
     repr_printer(A, "A")
     assert repr(A) == (

@@ -2,6 +2,8 @@ import inspect
 import re
 from collections.abc import Mapping
 
+import numpy as np
+
 from ... import _STANDARD_OPERATOR_NAMES, binary, monoid, op
 from ...dtypes import (
     BOOL,
@@ -18,11 +20,97 @@ from ...dtypes import (
     lookup_dtype,
 )
 from ...exceptions import check_status_carg
-from .. import ffi, lib
-from ..expr import InfixExprBase
+from .. import _has_numba, ffi, lib
 from ..utils import libget
-from .base import OpBase, ParameterizedUdf, TypedOpBase, _call_op, _hasop
-from .binary import BinaryOp, ParameterizedBinaryOp
+from .base import OpBase, ParameterizedUdf, TypedOpBase, _BinaryopJitDelegate, _hasop
+from .binary import BinaryOp, ParameterizedBinaryOp, TypedBuiltinBinaryOp
+
+# The built-in monoids that lift to UDTs, with an identity made for each UDT
+_BUILTIN_UDT_MONOIDS = {"plus", "times", "min", "max"}
+
+
+def _is_builtin_binaryop(binaryop):
+    """True if ``binaryop`` is made of built-in GraphBLAS operators rather than a UDF.
+
+    Most built-ins, and the ``binary.numpy`` ops made from them (such as
+    ``float_power``), have neither ``orig_func`` nor ``_numba_func``. A few (``any``,
+    ``first``, ``pair``, ``second``) have Python functions for UDTs, but their typed
+    ops are ``TypedBuiltinBinaryOp``, which a UDF's never are.
+    """
+    return (
+        binaryop.orig_func is None
+        and binaryop._numba_func is None
+        or any(type(typed) is TypedBuiltinBinaryOp for typed in binaryop._typed_ops.values())
+    )
+
+
+def _scalar_identity(monoid_name, scalar_dtype):
+    """Return the identity of a built-in monoid for a numpy number or bool dtype, or ``None``.
+
+    For bool, ``min`` is logical and (identity ``True``) and ``max`` is logical or
+    (identity ``False``).
+    """
+    if monoid_name == "plus":
+        return scalar_dtype.type(0)
+    if monoid_name == "times":
+        return scalar_dtype.type(1)
+    if monoid_name not in {"min", "max"}:
+        return None
+    # Not ``np.issubdtype(scalar_dtype, np.integer)``: numpy files timedelta64
+    # under ``np.integer``, and ``np.iinfo`` rejects it.
+    if scalar_dtype.kind in "iu":
+        info = np.iinfo(scalar_dtype)
+        return info.max if monoid_name == "min" else info.min
+    if np.issubdtype(scalar_dtype, np.floating):
+        return scalar_dtype.type(np.inf if monoid_name == "min" else -np.inf)
+    if scalar_dtype == np.dtype(np.bool_):
+        return monoid_name == "min"
+    return None
+
+
+def _udt_identity(monoid_name, dtype):
+    """Return the identity of a built-in monoid on a UDT, as a value for ``Scalar.value``.
+
+    That is a numpy array for an array UDT, or a tuple of the fields' identities for
+    a record UDT, nested as the record is.
+    """
+    np_type = dtype.np_type if hasattr(dtype, "np_type") else dtype
+    return _udt_identity_np(monoid_name, np_type, dtype)
+
+
+def _udt_identity_np(monoid_name, np_type, top_dtype):
+    if np_type.subdtype is not None:
+        base_dtype, shape = np_type.subdtype
+        val = _scalar_identity(monoid_name, base_dtype)
+        # Unreachable: the binary op compiles first, and min and max refuse arrays whose
+        # elements are not real numbers
+        if val is None:  # pragma: no cover (safety)
+            raise KeyError(
+                f"monoid.{monoid_name} does not work with {top_dtype}: "
+                f"base dtype {base_dtype} is not numeric"
+            )
+        return np.full(shape, val, dtype=base_dtype)
+    if np_type.names is not None:
+        vals = []
+        for field_name in np_type.names:
+            field_dtype = np_type.fields[field_name][0]
+            if field_dtype.names is not None or field_dtype.subdtype is not None:
+                val = _udt_identity_np(monoid_name, field_dtype, top_dtype)
+            else:
+                val = _scalar_identity(monoid_name, field_dtype)
+                if val is None:
+                    raise KeyError(
+                        f"monoid.{monoid_name} does not work with {top_dtype}: "
+                        f"field {field_name!r} has unsupported dtype {field_dtype}"
+                    )
+            vals.append(val)
+        return tuple(vals)
+    # Unreachable: the binary op compiles first, and a lifted op refuses a UDT that is
+    # neither a record nor an array
+    raise KeyError(  # pragma: no cover (safety)
+        f"monoid.{monoid_name} does not work with {top_dtype}"
+    )
+
 
 ffi_new = ffi.new
 
@@ -35,25 +123,6 @@ class TypedBuiltinMonoid(TypedOpBase):
     def __init__(self, parent, name, type_, return_type, gb_obj, gb_name):
         super().__init__(parent, name, type_, return_type, gb_obj, gb_name)
         self._identity = None
-
-    def __call__(self, left, right=None, *, left_default=None, right_default=None):
-        if left_default is not None or right_default is not None:
-            if (
-                left_default is None
-                or right_default is None
-                or right is not None
-                or not isinstance(left, InfixExprBase)
-                or left.method_name != "ewise_add"
-            ):
-                raise TypeError(
-                    "Specifying `left_default` or `right_default` keyword arguments implies "
-                    "performing `ewise_union` operation with infix notation.\n"
-                    "There is only one valid way to do this:\n\n"
-                    f">>> {self}(x | y, left_default=0, right_default=0)\n\nwhere x and y "
-                    "are Vectors or Matrices, and left_default and right_default are scalars."
-                )
-            return left.left.ewise_union(left.right, self, left_default, right_default)
-        return _call_op(self, left, right)
 
     @property
     def identity(self):
@@ -84,11 +153,17 @@ class TypedBuiltinMonoid(TypedOpBase):
         """True if ``monoid(x, x) == x`` for any x."""
         return self.parent.is_idempotent
 
+    __call__ = TypedBuiltinBinaryOp.__call__
 
-class TypedUserMonoid(TypedOpBase):
+
+class TypedUserMonoid(_BinaryopJitDelegate, TypedOpBase):
     __slots__ = "binaryop", "identity"
     opclass = "Monoid"
     is_commutative = True
+    # Not ``_owns_gb_obj``, so the GrB_Monoid is never freed, though ``GrB_Monoid_free``
+    # does not read the BinaryOp and no reason to keep it is known. Each Monoid made and
+    # dropped (an anonymous one, or a parameterized one past its cache) leaks one handle
+    # per type.
 
     def __init__(self, parent, name, type_, return_type, gb_obj, binaryop, identity):
         super().__init__(parent, name, type_, return_type, gb_obj, f"{name}_{type_}")
@@ -151,22 +226,25 @@ class ParameterizedMonoid(ParameterizedUdf):
         name = f"monoid.{self.name}"
         if not self._anonymous and name in _STANDARD_OPERATOR_NAMES:  # pragma: no cover
             return name
-        return (self._deserialize, (self.name, self.binaryop, self.identity, self._anonymous))
+        return (
+            self._deserialize,
+            (self.name, self.binaryop, self.identity, self._anonymous, self._is_idempotent),
+        )
 
     @staticmethod
-    def _deserialize(name, binaryop, identity, anonymous):
+    def _deserialize(name, binaryop, identity, anonymous, is_idempotent=False):
         if anonymous:
-            return Monoid.register_anonymous(binaryop, identity, name)
+            return Monoid.register_anonymous(binaryop, identity, name, is_idempotent=is_idempotent)
         if (rv := Monoid._find(name)) is not None:
             return rv
-        return Monoid.register_new(name, binaryop, identity)
+        return Monoid.register_new(name, binaryop, identity, is_idempotent=is_idempotent)
 
 
 class Monoid(OpBase):
     """Takes two inputs and returns one output, all of the same data type.
 
     Built-in and registered Monoids are located in the ``graphblas.monoid`` namespace
-    as well as in the ``graphblas.ops`` combined namespace.
+    as well as in the ``graphblas.op`` combined namespace.
     """
 
     __slots__ = "_binaryop", "_identity", "_is_idempotent"
@@ -198,6 +276,22 @@ class Monoid(OpBase):
     def _build(cls, name, binaryop, identity, *, is_idempotent=False, anonymous=False):
         if type(binaryop) is not BinaryOp:
             raise TypeError(f"binaryop must be a BinaryOp, not {type(binaryop)}")
+        if _is_builtin_binaryop(binaryop):
+            # Refused before any object is made. A built-in BinaryOp's typed ops have
+            # no ``_monoid`` slot, so ``TypedUserMonoid`` would raise AttributeError
+            # partway, after pointing ``binary.<name>._monoid`` at the half-built
+            # monoid. Also, SuiteSparse ignores the identity given to
+            # ``GrB_Monoid_new`` when the built-in op has a built-in monoid (max, min,
+            # plus, times, any), so the result would disagree with
+            # ``monoid[dtype].identity``.
+            raise TypeError(
+                "binaryop must be a user-defined BinaryOp, not the built-in "
+                f"binary.{binaryop.name}. Built-in binary operators already own their "
+                "monoid association (binary.plus resolves to monoid.plus, and so on). "
+                "To build a monoid with a different identity, register the function as "
+                "a new BinaryOp (BinaryOp.register_new or BinaryOp.register_anonymous) "
+                "and pass that."
+            )
         if name is None:
             name = binaryop.name
         new_type_obj = cls(
@@ -239,7 +333,7 @@ class Monoid(OpBase):
             dtype2 = dtype
         elif dtype != dtype2:
             raise TypeError(
-                "Monoid inputs must be the same dtype (got {dtype} and {dtype2}); "
+                f"Monoid inputs must be the same dtype (got {dtype} and {dtype2}); "
                 "unable to coerce when using UDTs."
             )
         if dtype in self._udt_types:
@@ -248,12 +342,33 @@ class Monoid(OpBase):
         from ..scalar import Scalar
 
         ret_type = binaryop.return_type
-        identity = Scalar.from_value(self._identity, dtype=ret_type, is_cscalar=True)
+        if ret_type != dtype:
+            # Checked here: GrB_Monoid_new_UDT reports it as a DomainMismatch with no message
+            raise TypeError(
+                f"monoid.{self.name} does not work with {dtype}: a monoid's binary operator "
+                f"must return its input type, {dtype}, not {ret_type}"
+            )
+        identity_val = self._identity
+        if identity_val is None and self._binaryop is None and self.name in _BUILTIN_UDT_MONOIDS:
+            # A built-in monoid lifted to a UDT. Only built-in monoids have no
+            # ``_binaryop``: a user's monoid named like one (after its op's function, or
+            # by ``name=``) must not get that identity.
+            identity_val = _udt_identity(self.name, ret_type)
+        if identity_val is None:
+            raise KeyError(
+                f"monoid.{self.name} does not work with {dtype}: "
+                "no identity value (provide one via Monoid.register_anonymous)"
+            )
+        if ret_type._is_udt:
+            identity = Scalar(ret_type, is_cscalar=True)
+            identity.value = identity_val
+        else:
+            identity = Scalar.from_value(identity_val, dtype=ret_type, is_cscalar=True)
         new_monoid = ffi_new("GrB_Monoid*")
         status = lib.GrB_Monoid_new_UDT(new_monoid, binaryop.gb_obj, identity.gb_obj)
         check_status_carg(status, "Monoid", new_monoid[0])
         op = TypedUserMonoid(
-            new_monoid,
+            self,
             self.name,
             dtype,
             ret_type,
@@ -261,7 +376,7 @@ class Monoid(OpBase):
             binaryop,
             identity,
         )
-        self._udt_types[dtype] = dtype
+        self._udt_types[dtype] = ret_type
         self._udt_ops[dtype] = op
         return op
 
@@ -274,10 +389,10 @@ class Monoid(OpBase):
 
         Parameters
         ----------
-        binaryop: BinaryOp or ParameterizedBinaryOp
+        binaryop : BinaryOp or ParameterizedBinaryOp
             The binary operator of the monoid, which should be able to use the same
             dtype for both inputs and the output.
-        identity: scalar or Mapping
+        identity : scalar or Mapping
             The identity of the monoid such that ``op(x, identity) == x`` for any x.
             ``identity`` may also be a mapping from dtype to scalar.
         name : str, optional
@@ -288,6 +403,7 @@ class Monoid(OpBase):
         Returns
         -------
         Monoid or ParameterizedMonoid
+
         """
         if type(binaryop) is ParameterizedBinaryOp:
             return ParameterizedMonoid(
@@ -307,10 +423,10 @@ class Monoid(OpBase):
             The name of the operator. This will show up as ``gb.monoid.{name}``.
             The name may contain periods, ".", which will result in nested objects
             such as ``gb.monoid.x.y.z`` for name ``"x.y.z"``.
-        binaryop: BinaryOp or ParameterizedBinaryOp
+        binaryop : BinaryOp or ParameterizedBinaryOp
             The binary operator of the monoid, which should be able to use the same
             dtype for both inputs and the output.
-        identity: scalar or Mapping
+        identity : scalar or Mapping
             The identity of the monoid such that ``op(x, identity) == x`` for any x.
             ``identity`` may also be a mapping from dtype to scalar.
         is_idempotent : bool, default False
@@ -327,12 +443,18 @@ class Monoid(OpBase):
         >>> gb.core.operator.Monoid.register_new("max_zero", gb.binary.max_zero, 0)
         >>> dir(gb.monoid)
         [..., 'max_zero', ...]
+
         """
         module, funcname = cls._remove_nesting(name)
         if lazy:
             module._delayed[funcname] = (
                 cls.register_new,
-                {"name": name, "binaryop": binaryop, "identity": identity},
+                {
+                    "name": name,
+                    "binaryop": binaryop,
+                    "identity": identity,
+                    "is_idempotent": is_idempotent,
+                },
             )
         elif type(binaryop) is ParameterizedBinaryOp:
             monoid = ParameterizedMonoid(name, binaryop, identity, is_idempotent=is_idempotent)
@@ -364,11 +486,28 @@ class Monoid(OpBase):
                 self._udt_ops = {}  # {dtype: TypedUserMonoid}
 
     def __reduce__(self):
-        if self._anonymous:
-            return (self.register_anonymous, (self._binaryop, self._identity, self.name))
-        if (name := f"monoid.{self.name}") in _STANDARD_OPERATOR_NAMES:
+        if not self._anonymous and (name := f"monoid.{self.name}") in _STANDARD_OPERATOR_NAMES:
             return name
-        return (self._deserialize, (self.name, self._binaryop, self._identity))
+        # A deserializer of its own, because ``OpBase._deserialize`` cannot pass the
+        # keyword-only ``is_idempotent``
+        return (
+            Monoid._deserialize_named_monoid,
+            (
+                self.name,
+                self._binaryop,
+                self._identity,
+                self._anonymous,
+                self._is_idempotent,
+            ),
+        )
+
+    @staticmethod
+    def _deserialize_named_monoid(name, binaryop, identity, anonymous, is_idempotent):
+        if anonymous:
+            return Monoid.register_anonymous(binaryop, identity, name, is_idempotent=is_idempotent)
+        if (rv := Monoid._find(name)) is not None:
+            return rv
+        return Monoid.register_new(name, binaryop, identity, is_idempotent=is_idempotent)
 
     @property
     def binaryop(self):
@@ -438,6 +577,13 @@ class Monoid(OpBase):
         any_._identity = 0
         any_._udt_types = {}
         any_._udt_ops = {}
+        # Enable element-wise monoids on UDTs (``plus``, ``times``, ``min``, ``max``).
+        if _has_numba:
+            for name in _BUILTIN_UDT_MONOIDS:
+                mon = getattr(monoid, name, None)
+                if mon is not None:
+                    mon._udt_types = {}
+                    mon._udt_ops = {}
         cls._initialized = True
 
     commutes_to = TypedBuiltinMonoid.commutes_to

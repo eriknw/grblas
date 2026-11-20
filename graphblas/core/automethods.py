@@ -7,13 +7,46 @@ To automatically create the functions, run:
 $ python -m graphblas.core.automethods
 
 """
+
 from .. import config
+
+# Scalar attributes that only read the value. For an index expression (``v[i]``,
+# ``A[i, j]``), _get_value computes them with ScalarIndexExpr._extract_fast: one
+# extractElement into a C scalar, without the GrB_Scalar that ``.new()`` makes.
+# Other expressions have no _extract_fast and use ``.new()``.
+_fast_scalar_attrs = frozenset(
+    {
+        "value",
+        "__float__",
+        "__int__",
+        "__complex__",
+        "__index__",
+        "__bool__",
+        "__array__",
+        "is_empty",
+        "_is_empty",
+    }
+)
 
 
 def _get_value(self, attr=None, default=None):
     if config.get("autocompute"):
         if self._value is None:
-            self._value = self.new()
+            if (
+                attr in _fast_scalar_attrs
+                and (extract_fast := getattr(self, "_extract_fast", None)) is not None
+            ):
+                self._value = extract_fast()
+            else:
+                self._value = self.new()
+        elif (
+            attr not in _fast_scalar_attrs
+            and getattr(self, "_extract_fast", None) is not None
+            and self._value._is_cscalar != self._is_cscalar
+        ):
+            # A value read cached a C scalar (_extract_fast); give the other attributes
+            # the kind of Scalar this expression reports, holding the same value.
+            self._value = self._value.dup(is_cscalar=self._is_cscalar, name=self._value.name)
         if attr is None:
             return self._value
         return getattr(self._value, attr)
@@ -281,10 +314,6 @@ def to_edgelist(self):
     return self._get_value("to_edgelist")
 
 
-def to_values(self):
-    return self._get_value("to_values")
-
-
 def value(self):
     return self._get_value("value")
 
@@ -398,7 +427,6 @@ def _main():
         "ss",
         "to_coo",
         "to_dense",
-        "to_values",
     }
     vector = {
         "_as_matrix",

@@ -1,18 +1,34 @@
 import itertools
-import warnings
 from collections.abc import Sequence
 
 import numpy as np
 
 from .. import backend, binary, monoid, select, semiring
 from ..dtypes import _INDEX, FP64, INT64, lookup_dtype, unify
-from ..exceptions import DimensionMismatch, InvalidValue, NoValue, check_status
+from ..exceptions import (
+    DimensionMismatch,
+    GrB_NO_VALUE,
+    InvalidValue,
+    NoValue,
+    check_status,
+    check_status_carg,
+)
 from . import _supports_udfs, automethods, ffi, lib, utils
-from .base import BaseExpression, BaseType, _check_mask, call
+from .base import BaseExpression, BaseType, _is_recording, call
 from .descriptor import lookup as descriptor_lookup
-from .expr import _ALL_INDICES, AmbiguousAssignOrExtract, IndexerResolver, Updater
-from .mask import Mask, StructuralMask, ValueMask
-from .operator import UNKNOWN_OPCLASS, find_opclass, get_semiring, get_typed_op, op_from_string
+from .dtypes import _raise_dtype_or_arraylike
+from .expr import _ALL_INDICES, AmbiguousAssignOrExtract, IndexerResolver, InfixExprBase, Updater
+from .literals import _literal_operand, _literal_store_dtype, _weak_builtin_literal_dtype
+from .mask import Mask, StructuralMask, ValueMask, _check_mask
+from .operator import (
+    UNKNOWN_OPCLASS,
+    _get_typed_op_from_exprs,
+    find_opclass,
+    get_semiring,
+    get_typed_op,
+    op_from_string,
+)
+from .operator.select import _value_select_in_own_type
 from .scalar import (
     _COMPLETE,
     _MATERIALIZE,
@@ -21,10 +37,20 @@ from .scalar import (
     ScalarIndexExpr,
     _as_scalar,
     _scalar_index,
+    _union_default,
+)
+from .udt import (
+    _cast_for_store,
+    _element_shapes_differ,
+    _ewise_add_cast_error,
+    _ewise_add_needs_cast,
+    _fused_store_expr,
+    _store_cast_op,
 )
 from .utils import (
     _CArray,
     _Pointer,
+    check_element_shape,
     class_property,
     get_order,
     ints_to_numpy_buffer,
@@ -34,7 +60,14 @@ from .utils import (
     values_to_numpy_buffer,
     wrapdoc,
 )
-from .vector import Vector, VectorExpression, VectorIndexExpr, _isclose_recipe, _select_mask
+from .vector import (
+    _SET_ELEMENT_TYPES,
+    Vector,
+    VectorExpression,
+    VectorIndexExpr,
+    _isclose_recipe,
+    _select_mask,
+)
 
 if backend == "suitesparse":
     from .ss.matrix import ss
@@ -67,13 +100,13 @@ def _m_mult_v(updater, left, right, op):
     updater << left.mxm(right.diag(name="M_temp"), get_semiring(monoid.any, op))
 
 
-def _m_union_m(updater, left, right, left_default, right_default, op, dtype):
+def _m_union_m(updater, left, right, left_default, right_default, op):
     mask = updater.kwargs.get("mask")
     opts = updater.opts
-    new_left = left.dup(dtype, clear=True)
+    new_left = left.dup(op.type, clear=True)
     new_left(mask=mask, **opts) << binary.second(right, left_default)
     new_left(mask=mask, **opts) << binary.first(left | new_left)
-    new_right = right.dup(dtype, clear=True)
+    new_right = right.dup(op.type2, clear=True)
     new_right(mask=mask, **opts) << binary.second(left, right_default)
     new_right(mask=mask, **opts) << binary.first(right | new_right)
     updater << op(new_left & new_right)
@@ -94,9 +127,31 @@ def _reposition(updater, indices, chunk):
 
 def _power(updater, A, n, op):
     opts = updater.opts
+
+    def times(left, right):
+        # ``op`` is typed for A. A product can have another type (an INT8[3] UDT
+        # squares to FP64[3] under truediv), and GraphBLAS casts a built-in operand
+        # to ``op``'s type but not a UDT, so a product of UDTs of other types takes
+        # ``op`` typed for them.
+        if A.dtype._is_udt and (left.dtype != op.type or right.dtype != op.type2):
+            return get_typed_op(op.parent, left.dtype, right.dtype, kind="semiring")(left @ right)
+        return op(left @ right)
+
+    if n == 0:
+        v = Vector.from_scalar(op.binaryop.monoid.identity, A._nrows, A.dtype, name="v_diag")
+        updater << v.diag(name="M_diag")
+        return
     if n == 1:
         updater << A
         return
+    if (out_dtype := updater.parent.dtype) is not A.dtype and (
+        out_dtype._is_udt or A.dtype._is_udt
+    ):
+        # The last product is stored by mxm, which cannot cast a UDT as it writes;
+        # raise before computing the others.
+        expr = times(A, A)
+        if _store_cast_op(expr.dtype, out_dtype) is not None:
+            _fused_store_expr(expr, out_dtype)
     # Use repeated squaring: compute A^2, A^4, A^8, etc., and combine terms as needed.
     # See `numpy.linalg.matrix_power` for a simpler implementation to understand how this works.
     # We reuse `result` and `square` outputs, and use `square_expr` so masks can be applied.
@@ -129,14 +184,14 @@ def _power(updater, A, n, op):
                     result = square.dup(name="Power", **opts)
             elif n == 0:
                 # All done! No more terms to compute
-                updater << op(result @ square)
+                updater << times(result, square)
                 return
             elif result is A:
                 # Now we need to create a new matrix for the intermediate result
-                result = op(result @ square).new(name="Power", **opts)
+                result = times(result, square).new(name="Power", **opts)
             else:
                 # Main branch: multiply `square` into `result`
-                result(**opts) << op(result @ square)
+                result(**opts) << times(result, square)
         n, bit = divmod(n, 2)
         if square_expr is not None:
             # We need to perform another squaring, so evaluate current `square_expr` first
@@ -148,10 +203,10 @@ def _power(updater, A, n, op):
                 square << square_expr
         if square is None:
             # First iteration! Create expression for first square
-            square_expr = op(A @ A)
+            square_expr = times(A, A)
         else:
             # Expression for repeated squaring
-            square_expr = op(square @ square)
+            square_expr = times(square, square)
 
 
 class Matrix(BaseType):
@@ -169,17 +224,22 @@ class Matrix(BaseType):
         Orientation of the Matrix.
     name : str, optional
         Name to give the Matrix. This will be displayed in the ``__repr__``.
+
     """
 
-    __slots__ = "_nrows", "_ncols", "_parent", "ss"
+    __slots__ = "_nrows", "_ncols", "_parent"
     ndim = 2
     _is_transposed = False
     _name_counter = itertools.count()
+    __networkx_backend__ = "graphblas"
     __networkx_plugin__ = "graphblas"
 
     def __new__(cls, dtype=FP64, nrows=0, ncols=0, order=None, *, name=None):
         self = object.__new__(cls)
-        self.dtype = lookup_dtype(dtype)
+        try:
+            self.dtype = lookup_dtype(dtype)
+        except (ValueError, TypeError) as exc:
+            _raise_dtype_or_arraylike("Matrix", dtype, exc)
         nrows = _as_scalar(nrows, _INDEX, is_cscalar=True)
         ncols = _as_scalar(ncols, _INDEX, is_cscalar=True)
         self.name = f"M_{next(Matrix._name_counter)}" if name is None else name
@@ -188,10 +248,8 @@ class Matrix(BaseType):
         self._nrows = nrows.value
         self._ncols = ncols.value
         self._parent = None
-        if backend == "suitesparse":
-            self.ss = ss(self)
-            if order is not None:
-                self.ss.orientation = get_order(order)
+        if order is not None and backend == "suitesparse":
+            self.ss.orientation = get_order(order)
         return self
 
     @classmethod
@@ -203,8 +261,6 @@ class Matrix(BaseType):
         self._nrows = nrows
         self._ncols = ncols
         self._parent = parent
-        if backend == "suitesparse":
-            self.ss = ss(self)
         return self
 
     def __del__(self):
@@ -220,13 +276,19 @@ class Matrix(BaseType):
         """Cast this Matrix with one column to a Vector.
 
         This is SuiteSparse-specific and may change in the future.
-        This does not copy the matrix.
+        This does not copy the matrix, but converts it to be stored by column if it
+        is stored by row.
         """
         if self._ncols != 1:
             raise ValueError(
                 f"Matrix must have a single column (not {self._ncols}) to be cast to a Vector"
             )
         if backend == "suitesparse":
+            # SuiteSparse stores a GrB_Vector as a one-column matrix by column. Cast
+            # from a matrix stored by row (a reshape of a by-row Matrix is one), the
+            # Vector would have size 1 to SuiteSparse whatever its Python-side size.
+            if self.ss.config["format"] != "by_col":
+                self.ss.config["format"] = "by_col"
             return Vector._from_obj(
                 ffi.cast("GrB_Vector*", self.gb_obj),
                 self.dtype,
@@ -290,6 +352,7 @@ class Matrix(BaseType):
         Examples
         --------
             >>> del M[1, 5]
+
         """
         del Updater(self, opts=opts)[keys]
 
@@ -304,6 +367,7 @@ class Matrix(BaseType):
         .. code-block:: python
 
             subM = M[[1, 3, 5], :].new()
+
         """
         resolved_indexes = IndexerResolver(self, keys)
         shape = resolved_indexes.shape
@@ -325,7 +389,45 @@ class Matrix(BaseType):
         .. code-block:: python
 
             M[0, 0:3] = 17
+
         """
+        # Fast path; see vector._SET_ELEMENT_TYPES. An int beyond INT64 takes the full
+        # path, which types it as the matrix's dtype (``uint64_mat[i, j] = 2**63``; see
+        # literals._literal_store_dtype).
+        if (
+            not opts
+            and type(keys) is tuple
+            and len(keys) == 2
+            and type(expr) in _SET_ELEMENT_TYPES
+            and (type(expr) is not int or -(2**63) <= expr < 2**63)
+            and not self.dtype._is_udt
+            and not _is_recording()
+        ):
+            row, col = keys
+            if (type(row) is int or isinstance(row, np.integer)) and (
+                type(col) is int or isinstance(col, np.integer)
+            ):
+                rowidx = row.__index__()
+                colidx = col.__index__()
+                nrows = self._nrows
+                ncols = self._ncols
+                if rowidx < 0:
+                    rowidx += nrows
+                if rowidx < 0 or rowidx >= nrows:
+                    raise IndexError(f"Index out of range: index={row}, size={nrows}")
+                if colidx < 0:
+                    colidx += ncols
+                if colidx < 0 or colidx >= ncols:
+                    raise IndexError(f"Index out of range: index={col}, size={ncols}")
+                vdtype = lookup_dtype(type(expr), expr)
+                cvalue = ffi_new(f"{vdtype.c_type}*")
+                cvalue[0] = expr  # cffi coercion, identical to the Scalar.value setter
+                err_code = utils.libget(f"GrB_Matrix_setElement_{vdtype.name}")(
+                    self.gb_obj[0], cvalue[0], rowidx, colidx
+                )
+                if err_code:
+                    check_status_carg(err_code, "Matrix", self.gb_obj[0])
+                return
         Updater(self, opts=opts)[keys] = expr
 
     def __contains__(self, index):
@@ -336,7 +438,41 @@ class Matrix(BaseType):
         .. code-block:: python
 
             (10, 15) in M
+
         """
+        # Fast path; see vector._SET_ELEMENT_TYPES. An index out of range takes the
+        # full path, which raises the IndexError. TransposedMatrix reuses this method.
+        if (
+            type(index) is tuple
+            and len(index) == 2
+            and not self.dtype._is_udt
+            and not _is_recording()
+        ):
+            row, col = index
+            if (type(row) is int or isinstance(row, np.integer)) and (
+                type(col) is int or isinstance(col, np.integer)
+            ):
+                rowidx = row.__index__()
+                colidx = col.__index__()
+                nrows = self._nrows
+                ncols = self._ncols
+                if rowidx < 0:
+                    rowidx += nrows
+                if colidx < 0:
+                    colidx += ncols
+                if 0 <= rowidx < nrows and 0 <= colidx < ncols:
+                    if self._is_transposed:
+                        rowidx, colidx = colidx, rowidx
+                    dtype = self.dtype
+                    res = ffi_new(f"{dtype.c_type}*")
+                    err_code = utils.libget(f"GrB_Matrix_extractElement_{dtype.name}")(
+                        res, self.gb_obj[0], rowidx, colidx
+                    )
+                    if err_code:
+                        if err_code == GrB_NO_VALUE:
+                            return False
+                        check_status_carg(err_code, "Matrix", self.gb_obj[0])
+                    return True
         extractor = self[index]
         if not extractor._is_scalar:
             raise TypeError(
@@ -349,14 +485,14 @@ class Matrix(BaseType):
     def __iter__(self):
         """Iterate over (row, col) indices which are present in the matrix."""
         rows, columns, _ = self.to_coo(values=False)
-        return zip(rows.flat, columns.flat)
+        return zip(rows.flat, columns.flat, strict=True)
 
     def __sizeof__(self):
         if backend == "suitesparse":
             size = ffi_new("size_t*")
             check_status(lib.GxB_Matrix_memoryUsage(size, self.gb_obj[0]), self)
             return size[0] + object.__sizeof__(self)
-        raise TypeError("Unable to get size of Matrix with backend: {backend}")
+        raise TypeError(f"Unable to get size of Matrix with backend: {backend}")
 
     def isequal(self, other, *, check_dtype=False, **opts):
         """Check for exact equality (same size, same structure).
@@ -365,21 +501,29 @@ class Matrix(BaseType):
         ----------
         other : Matrix
             The matrix to compare against
-        check_dtypes : bool
+        check_dtype : bool
             If True, also checks that dtypes match
 
         Returns
         -------
         bool
 
+        Notes
+        -----
+        Elements of array UDTs must have the same shape, as in ``np.array_equal``,
+        except that leading axes of length 1 are ignored; ``==`` broadcasts instead.
+
         See Also
         --------
         :meth:`isclose` : For equality check of floating point dtypes
+
         """
         other = self._expect_type(
             other, (Matrix, TransposedMatrix), within="isequal", argname="other"
         )
         if check_dtype and self.dtype != other.dtype:
+            return False
+        if _element_shapes_differ(self.dtype, other.dtype):
             return False
         if self._nrows != other._nrows:
             return False
@@ -404,7 +548,8 @@ class Matrix(BaseType):
     def isclose(self, other, *, rel_tol=1e-7, abs_tol=0.0, check_dtype=False, **opts):
         """Check for approximate equality (including same size and same structure).
 
-        Equivalent to: ``abs(a-b) <= max(rel_tol * max(abs(a), abs(b)), abs_tol)``.
+        Equivalent to: ``abs(a-b) <= max(rel_tol * max(abs(a), abs(b)), abs_tol)``,
+        except that, as in ``math.isclose``, an infinity is close only to itself.
 
         Parameters
         ----------
@@ -421,6 +566,7 @@ class Matrix(BaseType):
         -------
         bool
             Whether all values of the Matrix are close to the values in ``other``.
+
         """
         other = self._expect_type(
             other, (Matrix, TransposedMatrix), within="isclose", argname="other"
@@ -450,14 +596,18 @@ class Matrix(BaseType):
     def nrows(self):
         """Number of rows in the Matrix."""
         scalar = _scalar_index("s_nrows")
-        call("GrB_Matrix_nrows", [_Pointer(scalar), self])
+        # TransposedMatrix shares this, and reports against its Matrix (no error function)
+        matrix = self._matrix if self._is_transposed else self
+        call("GrB_Matrix_nrows", [_Pointer(scalar, exc_arg=matrix), self])
         return scalar.gb_obj[0]
 
     @property
     def ncols(self):
         """Number of columns in the Matrix."""
         scalar = _scalar_index("s_ncols")
-        call("GrB_Matrix_ncols", [_Pointer(scalar), self])
+        # TransposedMatrix shares this, and reports against its Matrix (no error function)
+        matrix = self._matrix if self._is_transposed else self
+        call("GrB_Matrix_ncols", [_Pointer(scalar, exc_arg=matrix), self])
         return scalar.gb_obj[0]
 
     @property
@@ -469,7 +619,9 @@ class Matrix(BaseType):
     def nvals(self):
         """Number of non-empty values in the Matrix."""
         scalar = _scalar_index("s_nvals")
-        call("GrB_Matrix_nvals", [_Pointer(scalar), self])
+        # TransposedMatrix shares this, and reports against its Matrix (no error function)
+        matrix = self._matrix if self._is_transposed else self
+        call("GrB_Matrix_nvals", [_Pointer(scalar, exc_arg=matrix), self])
         return scalar.gb_obj[0]
 
     @property
@@ -508,42 +660,6 @@ class Matrix(BaseType):
         self._nrows = nrows.value
         self._ncols = ncols.value
 
-    def to_values(self, dtype=None, *, rows=True, columns=True, values=True, sort=True):
-        """Extract the indices and values as a 3-tuple of numpy arrays
-        corresponding to the COO format of the Matrix.
-
-        .. deprecated:: 2022.11.0
-            ``Matrix.to_values`` will be removed in a future release.
-            Use ``Matrix.to_coo`` instead. Will be removed in version 2023.9.0 or later
-
-        Parameters
-        ----------
-        dtype :
-            Requested dtype for the output values array.
-        rows : bool, default=True
-            Whether to return rows; will return ``None`` for rows if ``False``
-        columns : bool, default=True
-            Whether to return columns; will return ``None`` for columns if ``False``
-        values : bool, default=True
-            Whether to return values; will return ``None`` for values if ``False``
-        sort : bool, default=True
-            Whether to require sorted indices.
-            If internally stored rowwise, the sorting will be first by rows, then by column.
-            If internally stored columnwise, the sorting will be first by column, then by row.
-
-        Returns
-        -------
-        np.ndarray[dtype=uint64] : Rows
-        np.ndarray[dtype=uint64] : Columns
-        np.ndarray : Values
-        """
-        warnings.warn(
-            "`Matrix.to_values(...)` is deprecated; please use `Matrix.to_coo(...)` instead.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return self.to_coo(dtype, rows=rows, columns=columns, values=values, sort=sort)
-
     def to_coo(self, dtype=None, *, rows=True, columns=True, values=True, sort=True):
         """Extract the indices and values as a 3-tuple of numpy arrays
         corresponding to the COO format of the Matrix.
@@ -554,7 +670,7 @@ class Matrix(BaseType):
             Requested dtype for the output values array.
         rows : bool, default=True
             Whether to return rows; will return ``None`` for rows if ``False``
-        columns  :bool, default=True
+        columns : bool, default=True
             Whether to return columns; will return ``None`` for columns if ``False``
         values : bool, default=True
             Whether to return values; will return ``None`` for values if ``False``
@@ -574,6 +690,7 @@ class Matrix(BaseType):
         np.ndarray[dtype=uint64] : Rows
         np.ndarray[dtype=uint64] : Columns
         np.ndarray : Values
+
         """
         if sort and backend == "suitesparse":
             self.wait()  # sort in SS
@@ -640,6 +757,7 @@ class Matrix(BaseType):
         -------
         np.ndarray[dtype=uint64] : Edgelist
         np.ndarray : Values
+
         """
         rows, columns, values = self.to_coo(dtype, values=values, sort=sort)
         return (np.column_stack([rows, columns]), values)
@@ -656,13 +774,14 @@ class Matrix(BaseType):
         # TODO: accept `dtype` keyword to match the dtype of `values`?
         rows = ints_to_numpy_buffer(rows, np.uint64, name="row indices")
         columns = ints_to_numpy_buffer(columns, np.uint64, name="column indices")
-        values, dtype = values_to_numpy_buffer(values, self.dtype)
+        values, _dtype = values_to_numpy_buffer(values, self.dtype)
         n = values.shape[0]
         if rows.size != n or columns.size != n:
             raise ValueError(
                 "`rows` and `columns` and `values` lengths must match: "
-                f"{rows.size}, {columns.size}, {values.size}"
+                f"{rows.size}, {columns.size}, {n}"
             )
+        check_element_shape(values, self.dtype, 1)
         if clear:
             self.clear()
         if nrows is not None or ncols is not None:
@@ -720,13 +839,18 @@ class Matrix(BaseType):
         Returns
         -------
         Matrix
+
         """
         if dtype is not None or mask is not None or clear:
             if dtype is None:
                 dtype = self.dtype
             rv = Matrix(dtype, nrows=self._nrows, ncols=self._ncols, name=name)
             if not clear:
-                rv(mask=mask, **opts)[...] = self
+                if rv.dtype._is_udt or self.dtype._is_udt:
+                    # ``<<``, not assign: a UDT of another type casts in one pass.
+                    rv(mask=mask, **opts) << self
+                else:
+                    rv(mask=mask, **opts)[...] = self
         else:
             if opts:
                 # Ignore opts for now
@@ -751,6 +875,7 @@ class Matrix(BaseType):
         Returns
         -------
         :class:`~graphblas.Vector`
+
         """
         if backend == "suitesparse":
             from ..ss._core import diag
@@ -793,7 +918,11 @@ class Matrix(BaseType):
         the computations may be delayed and not yet safe to use by multiple threads.
         Use wait to force completion of the Matrix.
 
-        Has no effect in `blocking mode <../user_guide/init.html#graphblas-modes>`__.
+        In `blocking mode <../user_guide/init.html#graphblas-modes>`__, computations are
+        already complete. With SuiteSparse:GraphBLAS, "materialize" may still build the
+        hyper_hash of a hypersparse Matrix with more than 1024 non-empty rows or columns,
+        such as one from ``from_coo`` or an import; see ``Matrix.ss.unpack_hyperhash``.
+
         """
         how = how.lower()
         if how == "materialize":
@@ -820,7 +949,41 @@ class Matrix(BaseType):
         Returns
         -------
         Python scalar
+
         """
+        # Fast path; see vector._SET_ELEMENT_TYPES.
+        if (
+            (type(row) is int or isinstance(row, np.integer))
+            and (type(col) is int or isinstance(col, np.integer))
+            and not self.dtype._is_udt
+            and not _is_recording()
+        ):
+            rowidx = row.__index__()
+            colidx = col.__index__()
+            nrows = self._nrows
+            ncols = self._ncols
+            if rowidx < 0:
+                rowidx += nrows
+            if rowidx < 0 or rowidx >= nrows:
+                raise IndexError(f"Index out of range: index={row}, size={nrows}")
+            if colidx < 0:
+                colidx += ncols
+            if colidx < 0 or colidx >= ncols:
+                raise IndexError(f"Index out of range: index={col}, size={ncols}")
+            if self._is_transposed:
+                # TransposedMatrix reuses this method; gb_obj is the
+                # untransposed parent, so extract the mirrored element.
+                rowidx, colidx = colidx, rowidx
+            dtype = self.dtype
+            res = ffi_new(f"{dtype.c_type}*")
+            err_code = utils.libget(f"GrB_Matrix_extractElement_{dtype.name}")(
+                res, self.gb_obj[0], rowidx, colidx
+            )
+            if err_code:
+                if err_code == GrB_NO_VALUE:
+                    return default
+                check_status_carg(err_code, "Matrix", self.gb_obj[0])
+            return res[0]
         expr = self[row, col]
         if expr._is_scalar:
             rv = expr.new().value
@@ -828,61 +991,6 @@ class Matrix(BaseType):
         raise ValueError(
             "Bad row, col arguments in Matrix.get(...).  "
             "Indices should get a single element, which will be extracted as a Python scalar."
-        )
-
-    @classmethod
-    def from_values(
-        cls,
-        rows,
-        columns,
-        values,
-        dtype=None,
-        *,
-        nrows=None,
-        ncols=None,
-        dup_op=None,
-        name=None,
-    ):
-        """Create a new Matrix from row and column indices and values.
-
-        .. deprecated:: 2022.11.0
-            ``Matrix.from_values`` will be removed in a future release.
-            Use ``Matrix.from_coo`` instead. Will be removed in version 2023.9.0 or later
-
-        Parameters
-        ----------
-        rows : list or np.ndarray
-            Row indices.
-        columns : list or np.ndarray
-            Column indices.
-        values : list or np.ndarray or scalar
-            List of values. If a scalar is provided, all values will be set to this single value.
-        dtype :
-            Data type of the Matrix. If not provided, the values will be inspected
-            to choose an appropriate dtype.
-        nrows : int, optional
-            Number of rows in the Matrix. If not provided, ``nrows`` is computed
-            from the maximum row index found in ``rows``.
-        ncols : int, optional
-            Number of columns in the Matrix. If not provided, ``ncols`` is computed
-            from the maximum column index found in ``columns``.
-        dup_op : :class:`~graphblas.core.operator.BinaryOp`, optional
-            Function used to combine values if duplicate indices are found.
-            Leaving ``dup_op=None`` will raise an error if duplicates are found.
-        name : str, optional
-            Name to give the Matrix.
-
-        Returns
-        -------
-        Matrix
-        """
-        warnings.warn(
-            "`Matrix.from_values(...)` is deprecated; please use `Matrix.from_coo(...)` instead.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return cls.from_coo(
-            rows, columns, values, dtype, nrows=nrows, ncols=ncols, dup_op=dup_op, name=name
         )
 
     @classmethod
@@ -899,6 +1007,12 @@ class Matrix(BaseType):
         name=None,
     ):
         """Create a new Matrix from row and column indices and values.
+
+        .. warning::
+            When ``nrows`` or ``ncols`` is omitted, the shape is inferred from
+            the largest row or column index, so trailing all-empty rows or
+            columns are dropped. Pass ``nrows`` and ``ncols`` explicitly to pin
+            the shape.
 
         Parameters
         ----------
@@ -932,6 +1046,7 @@ class Matrix(BaseType):
         Returns
         -------
         Matrix
+
         """
         rows = ints_to_numpy_buffer(rows, np.uint64, name="row indices")
         columns = ints_to_numpy_buffer(columns, np.uint64, name="column indices")
@@ -956,7 +1071,8 @@ class Matrix(BaseType):
             if backend == "suitesparse":
                 C.ss.build_scalar(rows, columns, values.tolist())
             else:
-                C.build(rows, columns, np.broadcast_to(values, rows.size), dup_op=binary.any)
+                values = np.broadcast_to(values, (rows.size, *dtype.np_type.shape))
+                C.build(rows, columns, values, dup_op=binary.any)
         else:
             # Add the data
             # This needs to be the original data to get proper error messages
@@ -1011,6 +1127,7 @@ class Matrix(BaseType):
         Returns
         -------
         Matrix
+
         """
         edgelist_values = None
         if isinstance(edgelist, np.ndarray):
@@ -1031,7 +1148,7 @@ class Matrix(BaseType):
             rows = edgelist[:, 0]
             cols = edgelist[:, 1]
         else:
-            unzipped = list(zip(*edgelist))
+            unzipped = list(zip(*edgelist, strict=True))
             if len(unzipped) == 2:
                 rows, cols = unzipped
             elif len(unzipped) == 3:
@@ -1088,6 +1205,7 @@ class Matrix(BaseType):
                     f"expected {check_num}, got {ncols}"
                 )
         if values.ndim == 0:
+            values = np.broadcast_to(values, dtype.np_type.shape)  # One whole element
             if backend == "suitesparse":
                 # SuiteSparse GxB can handle iso-value
                 if fmt is _CSR_FORMAT:
@@ -1111,7 +1229,8 @@ class Matrix(BaseType):
                     dtype=dtype,
                     name=name,
                 )
-            values = np.broadcast_to(values, indices.size)
+            values = np.broadcast_to(values, (indices.size, *dtype.np_type.shape))
+        check_element_shape(values, dtype, 1)
         new_mat = ffi_new("GrB_Matrix*")
         rv = cls._from_obj(new_mat, dtype, nrows, ncols, name=name)
         if dtype._is_udt:
@@ -1180,6 +1299,7 @@ class Matrix(BaseType):
         to_csr
         Matrix.ss.import_csr
         io.from_scipy_sparse
+
         """
         return cls._from_csx(_CSR_FORMAT, indptr, col_indices, values, dtype, ncols, nrows, name)
 
@@ -1199,15 +1319,15 @@ class Matrix(BaseType):
         ----------
         indptr : list or np.ndarray
             Pointers for each column into row_indices and values; ``indptr.size == ncols + 1``.
-        col_indices : list or np.ndarray
-            Column indices.
+        row_indices : list or np.ndarray
+            Row indices.
         values : list or np.ndarray or scalar, default 1.0
             List of values. If a scalar is provided, all values will be set to this single value.
         dtype :
             Data type of the Matrix. If not provided, the values will be inspected
             to choose an appropriate dtype.
         nrows : int, optional
-            Number of rows in the Matrix. If not provided, ``ncols`` is computed
+            Number of rows in the Matrix. If not provided, ``nrows`` is computed
             from the maximum row index found in ``row_indices``.
         ncols : int, optional
             Number of columns in the Matrix. ncols is computed as ``len(indptr) - 1``.
@@ -1227,6 +1347,7 @@ class Matrix(BaseType):
         to_csc
         Matrix.ss.import_csc
         io.from_scipy_sparse
+
         """
         return cls._from_csx(_CSC_FORMAT, indptr, row_indices, values, dtype, nrows, ncols, name)
 
@@ -1287,13 +1408,19 @@ class Matrix(BaseType):
         to_dcsr
         Matrix.ss.import_hypercsr
         io.from_scipy_sparse
+
         """
         if backend == "suitesparse":
+            values, dtype = values_to_numpy_buffer(values, dtype, subarray_after=1)
+            is_iso = values.ndim == 0
+            if is_iso:
+                values = np.broadcast_to(values, dtype.np_type.shape)  # One whole element
             return cls.ss.import_hypercsr(
                 rows=compressed_rows,
                 indptr=indptr,
                 col_indices=col_indices,
                 values=values,
+                is_iso=is_iso,
                 nrows=nrows,
                 ncols=ncols,
                 dtype=dtype,
@@ -1371,13 +1498,19 @@ class Matrix(BaseType):
         to_dcsc
         Matrix.ss.import_hypercsc
         io.from_scipy_sparse
+
         """
         if backend == "suitesparse":
+            values, dtype = values_to_numpy_buffer(values, dtype, subarray_after=1)
+            is_iso = values.ndim == 0
+            if is_iso:
+                values = np.broadcast_to(values, dtype.np_type.shape)  # One whole element
             return cls.ss.import_hypercsc(
                 cols=compressed_cols,
                 indptr=indptr,
                 row_indices=row_indices,
                 values=values,
+                is_iso=is_iso,
                 nrows=nrows,
                 ncols=ncols,
                 dtype=dtype,
@@ -1432,6 +1565,7 @@ class Matrix(BaseType):
         Returns
         -------
         Matrix
+
         """
         if type(value) is not Scalar:
             try:
@@ -1485,6 +1619,7 @@ class Matrix(BaseType):
         Returns
         -------
         Matrix
+
         """
         values, dtype = values_to_numpy_buffer(values, dtype, subarray_after=2)
         if values.ndim == 0:
@@ -1498,6 +1633,7 @@ class Matrix(BaseType):
             raise ValueError("A >2d array is required to create a dense Matrix with subdtype")
         if values.ndim > 2 and dtype.np_type.subdtype is None:
             raise ValueError(f"values array must be 2d to create dense Matrix with dtype {dtype}")
+        check_element_shape(values, dtype, 2)
         if backend == "suitesparse":
             # Should we try to handle F-contiguous data w/o a copy?
             rv = cls.ss.import_fullr(values, dtype=dtype, name=name)
@@ -1544,6 +1680,7 @@ class Matrix(BaseType):
         Returns
         -------
         np.ndarray
+
         """
         max_nvals = self._nrows * self._ncols
         if fill_value is None or self._nvals == max_nvals:
@@ -1561,7 +1698,8 @@ class Matrix(BaseType):
             # dtype of fill_value can upcast the dtype
             if type(fill_value) is not Scalar:
                 try:
-                    fill_value = Scalar.from_value(fill_value, is_cscalar=None, name="")
+                    dtype = _weak_builtin_literal_dtype(self.dtype, fill_value)
+                    fill_value = Scalar.from_value(fill_value, dtype, is_cscalar=None, name="")
                 except TypeError:
                     fill_value = self._expect_type(
                         fill_value,
@@ -1591,7 +1729,7 @@ class Matrix(BaseType):
 
         Parameters
         ----------
-        d : Mapping or Sequence
+        nested_dicts : Mapping or Sequence
             The dict-like object to convert. The keys will be cast to uint64 for the indices.
         dtype :
             Data type of the Matrix. If not provided, the values will be inspected
@@ -1619,6 +1757,7 @@ class Matrix(BaseType):
         Returns
         -------
         Matrix
+
         """
         order = get_order(order)
         if isinstance(nested_dicts, Sequence):
@@ -1651,10 +1790,7 @@ class Matrix(BaseType):
         else:
             # If we know the dtype, then using `np.fromiter` is much faster
             dtype = lookup_dtype(dtype)
-            if dtype.np_type.subdtype is not None and np.__version__[:5] in {"1.21.", "1.22."}:
-                values, dtype = values_to_numpy_buffer(list(iter_values), dtype)  # FLAKY COVERAGE
-            else:
-                values = np.fromiter(iter_values, dtype.np_type)
+            values = np.fromiter(iter_values, dtype.np_type)
         return getattr(cls, methodname)(
             *args, indptr, col_indices, values, dtype, nrows=nrows, ncols=ncols, name=name
         )
@@ -1728,6 +1864,7 @@ class Matrix(BaseType):
         from_csr
         Matrix.ss.export
         io.to_scipy_sparse
+
         """
         if backend == "suitesparse":
             info = self.ss.export("csr", sort=sort)
@@ -1759,6 +1896,7 @@ class Matrix(BaseType):
         from_csc
         Matrix.ss.export
         io.to_scipy_sparse
+
         """
         if backend == "suitesparse":
             info = self.ss.export("csc", sort=sort)
@@ -1793,6 +1931,7 @@ class Matrix(BaseType):
         from_dcsc
         Matrix.ss.export
         io.to_scipy_sparse
+
         """
         if backend == "suitesparse":
             info = self.ss.export("hypercsr", sort=sort)
@@ -1835,6 +1974,7 @@ class Matrix(BaseType):
         from_dcsc
         Matrix.ss.export
         io.to_scipy_sparse
+
         """
         if backend == "suitesparse":
             info = self.ss.export("hypercsc", sort=sort)
@@ -1872,6 +2012,7 @@ class Matrix(BaseType):
         Returns
         -------
         dict
+
         """
         order = get_order(order)
         if order == "rowwise":
@@ -1882,17 +2023,17 @@ class Matrix(BaseType):
         # This is pretty fast, but can anybody make it faster? ;)
         cols = cols.tolist()
         values = values.tolist()
+        # Consecutive pairs of indptr, without sliding_window_view, which refuses
+        # the one-element indptr of a Matrix with no entries.
+        indptr = indptr.tolist()
         return {
-            row: dict(zip(cols[start:stop], values[start:stop]))
-            for row, (start, stop) in zip(
-                compressed_rows.tolist(),
-                np.lib.stride_tricks.sliding_window_view(indptr, 2).tolist(),
+            row: dict(zip(cols[start:stop], values[start:stop], strict=True))
+            for row, start, stop in zip(
+                compressed_rows.tolist(), indptr[:-1], indptr[1:], strict=True
             )
         }
         # Alternative
-        # slices = list(
-        #     itertools.starmap(slice, np.lib.stride_tricks.sliding_window_view(indptr, 2).tolist())
-        # )
+        # slices = list(itertools.starmap(slice, zip(indptr[:-1], indptr[1:])))
         # return {
         #     r: dict(zip(c, v))
         #     for r, c, v in zip(
@@ -1941,26 +2082,57 @@ class Matrix(BaseType):
 
             # Functional syntax
             C << monoid.max(A | B)
+
         """
+        return self._ewise_add(other, op)
+
+    def _ewise_add(self, other, op=monoid.plus, is_infix=False):
         method_name = "ewise_add"
-        other = self._expect_type(
-            other,
-            (Matrix, TransposedMatrix, Vector),
-            within=method_name,
-            argname="other",
-            op=op,
-        )
-        op = get_typed_op(op, self.dtype, other.dtype, kind="binary")
-        # Per the spec, op may be a semiring, but this is weird, so don't.
-        self._expect_op(op, ("BinaryOp", "Monoid"), within=method_name, argname="op")
-        if other.ndim == 1:
+        if is_infix:
+            from .infix import MatrixEwiseAddExpr, VectorEwiseAddExpr
+
+            other = self._expect_type(
+                other,
+                (Matrix, TransposedMatrix, Vector, MatrixEwiseAddExpr, VectorEwiseAddExpr),
+                within=method_name,
+                argname="other",
+                op=op,
+            )
+            op = _get_typed_op_from_exprs(op, self, other, kind="binary")
+            # Per the spec, op may be a semiring, but this is weird, so don't.
+            self._expect_op(op, ("BinaryOp", "Monoid"), within=method_name, argname="op")
+            if isinstance(self, MatrixEwiseAddExpr):
+                self = op(self).new()
+            if isinstance(other, InfixExprBase):
+                other = op(other).new()
+        else:
+            other = self._expect_type(
+                other,
+                (Matrix, TransposedMatrix, Vector),
+                within=method_name,
+                argname="other",
+                op=op,
+            )
+            op = get_typed_op(op, self.dtype, other.dtype, kind="binary")
+            # Per the spec, op may be a semiring, but this is weird, so don't.
+            self._expect_op(op, ("BinaryOp", "Monoid"), within=method_name, argname="op")
+
+        if other.ndim == 1 and self._ncols != other._size:
             # Broadcast rowwise from the right
-            if self._ncols != other._size:
+            raise DimensionMismatch(
+                "Dimensions not compatible for broadcasting Vector from the right "
+                f"to rows of Matrix in {method_name}.  Matrix.ncols (={self._ncols}) "
+                f"must equal Vector.size (={other._size})."
+            )
+        if _ewise_add_needs_cast(op, self.dtype, other.dtype):
+            # GraphBLAS would report the UDT cast before the shapes.
+            if other.ndim == 2 and self.shape != other.shape:
                 raise DimensionMismatch(
-                    "Dimensions not compatible for broadcasting Vector from the right "
-                    f"to rows of Matrix in {method_name}.  Matrix.ncols (={self._ncols}) "
-                    f"must equal Vector.size (={other._size})."
+                    f"Matrix shapes must match in {method_name}: {self.shape} and {other.shape}"
                 )
+            raise _ewise_add_cast_error(op, self.dtype, other.dtype)
+
+        if other.ndim == 1:
             return MatrixExpression(
                 method_name,
                 None,
@@ -2009,14 +2181,41 @@ class Matrix(BaseType):
 
             # Functional syntax
             C << binary.gt(A & B)
+
         """
+        return self._ewise_mult(other, op)
+
+    def _ewise_mult(self, other, op=binary.times, is_infix=False):
         method_name = "ewise_mult"
-        other = self._expect_type(
-            other, (Matrix, TransposedMatrix, Vector), within=method_name, argname="other", op=op
-        )
-        op = get_typed_op(op, self.dtype, other.dtype, kind="binary")
-        # Per the spec, op may be a semiring, but this is weird, so don't.
-        self._expect_op(op, ("BinaryOp", "Monoid"), within=method_name, argname="op")
+        if is_infix:
+            from .infix import MatrixEwiseMultExpr, VectorEwiseMultExpr
+
+            other = self._expect_type(
+                other,
+                (Matrix, TransposedMatrix, Vector, MatrixEwiseMultExpr, VectorEwiseMultExpr),
+                within=method_name,
+                argname="other",
+                op=op,
+            )
+            op = _get_typed_op_from_exprs(op, self, other, kind="binary")
+            # Per the spec, op may be a semiring, but this is weird, so don't.
+            self._expect_op(op, ("BinaryOp", "Monoid"), within=method_name, argname="op")
+            if isinstance(self, MatrixEwiseMultExpr):
+                self = op(self).new()
+            if isinstance(other, InfixExprBase):
+                other = op(other).new()
+        else:
+            other = self._expect_type(
+                other,
+                (Matrix, TransposedMatrix, Vector),
+                within=method_name,
+                argname="other",
+                op=op,
+            )
+            op = get_typed_op(op, self.dtype, other.dtype, kind="binary")
+            # Per the spec, op may be a semiring, but this is weird, so don't.
+            self._expect_op(op, ("BinaryOp", "Monoid"), within=method_name, argname="op")
+
         if other.ndim == 1:
             # Broadcast rowwise from the right
             if self._ncols != other._size:
@@ -2077,50 +2276,58 @@ class Matrix(BaseType):
 
             # Functional syntax
             C << binary.div(A | B, left_default=1, right_default=1)
+
         """
+        return self._ewise_union(other, op, left_default, right_default)
+
+    def _ewise_union(self, other, op, left_default, right_default, is_infix=False):
         method_name = "ewise_union"
-        other = self._expect_type(
-            other, (Matrix, TransposedMatrix, Vector), within=method_name, argname="other", op=op
-        )
-        dtype = self.dtype if self.dtype._is_udt else None
-        if type(left_default) is not Scalar:
-            try:
-                left = Scalar.from_value(
-                    left_default, dtype, is_cscalar=False, name=""  # pragma: is_grbscalar
-                )
-            except TypeError:
-                left = self._expect_type(
-                    left_default,
-                    Scalar,
-                    within=method_name,
-                    keyword_name="left_default",
-                    extra_message="Literal scalars also accepted.",
-                    op=op,
-                )
+        if is_infix:
+            from .infix import MatrixEwiseAddExpr, VectorEwiseAddExpr
+
+            other = self._expect_type(
+                other,
+                (Matrix, TransposedMatrix, Vector, MatrixEwiseAddExpr, VectorEwiseAddExpr),
+                within=method_name,
+                argname="other",
+                op=op,
+            )
+            temp_op = _get_typed_op_from_exprs(op, self, other, kind="binary")
         else:
-            left = _as_scalar(left_default, dtype, is_cscalar=False)  # pragma: is_grbscalar
-        if type(right_default) is not Scalar:
-            try:
-                right = Scalar.from_value(
-                    right_default, dtype, is_cscalar=False, name=""  # pragma: is_grbscalar
-                )
-            except TypeError:
-                right = self._expect_type(
-                    right_default,
-                    Scalar,
-                    within=method_name,
-                    keyword_name="right_default",
-                    extra_message="Literal scalars also accepted.",
-                    op=op,
-                )
+            other = self._expect_type(
+                other,
+                (Matrix, TransposedMatrix, Vector),
+                within=method_name,
+                argname="other",
+                op=op,
+            )
+            temp_op = get_typed_op(op, self.dtype, other.dtype, kind="binary")
+
+        left = _union_default(self, left_default, temp_op.type, op, "left_default")
+        right = _union_default(self, right_default, temp_op.type2, op, "right_default")
+
+        if is_infix:
+            op1 = _get_typed_op_from_exprs(op, self, right, kind="binary")
+            op2 = _get_typed_op_from_exprs(op, left, other, kind="binary")
         else:
-            right = _as_scalar(right_default, dtype, is_cscalar=False)  # pragma: is_grbscalar
-        scalar_dtype = unify(left.dtype, right.dtype)
-        nonscalar_dtype = unify(self.dtype, other.dtype)
-        op = get_typed_op(op, scalar_dtype, nonscalar_dtype, is_left_scalar=True, kind="binary")
+            op1 = get_typed_op(op, self.dtype, right.dtype, kind="binary")
+            op2 = get_typed_op(op, left.dtype, other.dtype, kind="binary")
+        if op1 is not op2:
+            left_dtype = unify(op1.type, op2.type, is_right_scalar=True)
+            right_dtype = unify(op1.type2, op2.type2, is_left_scalar=True)
+            op = get_typed_op(op, left_dtype, right_dtype, kind="binary")
+        else:
+            op = op1
         self._expect_op(op, ("BinaryOp", "Monoid"), within=method_name, argname="op")
         if op.opclass == "Monoid":
             op = op.binaryop
+
+        if is_infix:
+            if isinstance(self, MatrixEwiseAddExpr):
+                self = op(self, left_default=left, right_default=right).new()
+            if isinstance(other, InfixExprBase):
+                other = op(other, left_default=left, right_default=right).new()
+
         expr_repr = "{0.name}.{method_name}({2.name}, {op}, {1._expr_name}, {3._expr_name})"
         if other.ndim == 1:
             # Broadcast rowwise from the right
@@ -2150,11 +2357,10 @@ class Matrix(BaseType):
                 expr_repr=expr_repr,
             )
         else:
-            dtype = unify(scalar_dtype, nonscalar_dtype, is_left_scalar=True)
             expr = MatrixExpression(
                 method_name,
                 None,
-                [self, left, other, right, _m_union_m, (self, other, left, right, op, dtype)],
+                [self, left, other, right, _m_union_m, (self, other, left, right, op)],
                 expr_repr=expr_repr,
                 nrows=self._nrows,
                 ncols=self._ncols,
@@ -2190,11 +2396,29 @@ class Matrix(BaseType):
 
             # Functional syntax
             C << semiring.min_plus(A @ v)
+
         """
+        return self._mxv(other, op)
+
+    def _mxv(self, other, op=semiring.plus_times, is_infix=False):
         method_name = "mxv"
-        other = self._expect_type(other, Vector, within=method_name, argname="other", op=op)
-        op = get_typed_op(op, self.dtype, other.dtype, kind="semiring")
-        self._expect_op(op, "Semiring", within=method_name, argname="op")
+        if is_infix:
+            from .infix import MatrixMatMulExpr, VectorMatMulExpr
+
+            other = self._expect_type(
+                other, (Vector, VectorMatMulExpr), within=method_name, argname="other", op=op
+            )
+            op = _get_typed_op_from_exprs(op, self, other, kind="semiring")
+            self._expect_op(op, "Semiring", within=method_name, argname="op")
+            if isinstance(self, MatrixMatMulExpr):
+                self = op(self).new()
+            if isinstance(other, VectorMatMulExpr):
+                other = op(other).new()
+        else:
+            other = self._expect_type(other, Vector, within=method_name, argname="other", op=op)
+            op = get_typed_op(op, self.dtype, other.dtype, kind="semiring")
+            self._expect_op(op, "Semiring", within=method_name, argname="op")
+
         expr = VectorExpression(
             method_name,
             "GrB_mxv",
@@ -2233,13 +2457,35 @@ class Matrix(BaseType):
 
             # Functional syntax
             C << semiring.min_plus(A @ B)
+
         """
+        return self._mxm(other, op)
+
+    def _mxm(self, other, op=semiring.plus_times, is_infix=False):
         method_name = "mxm"
-        other = self._expect_type(
-            other, (Matrix, TransposedMatrix), within=method_name, argname="other", op=op
-        )
-        op = get_typed_op(op, self.dtype, other.dtype, kind="semiring")
-        self._expect_op(op, "Semiring", within=method_name, argname="op")
+        if is_infix:
+            from .infix import MatrixMatMulExpr
+
+            other = self._expect_type(
+                other,
+                (Matrix, TransposedMatrix, MatrixMatMulExpr),
+                within=method_name,
+                argname="other",
+                op=op,
+            )
+            op = _get_typed_op_from_exprs(op, self, other, kind="semiring")
+            self._expect_op(op, "Semiring", within=method_name, argname="op")
+            if isinstance(self, MatrixMatMulExpr):
+                self = op(self).new()
+            if isinstance(other, MatrixMatMulExpr):
+                other = op(other).new()
+        else:
+            other = self._expect_type(
+                other, (Matrix, TransposedMatrix), within=method_name, argname="other", op=op
+            )
+            op = get_typed_op(op, self.dtype, other.dtype, kind="semiring")
+            self._expect_op(op, "Semiring", within=method_name, argname="op")
+
         expr = MatrixExpression(
             method_name,
             "GrB_mxm",
@@ -2276,6 +2522,7 @@ class Matrix(BaseType):
         .. code-block:: python
 
             C << A.kronecker(B, op=binary.times)
+
         """
         method_name = "kronecker"
         other = self._expect_type(
@@ -2332,8 +2579,10 @@ class Matrix(BaseType):
 
             # Functional syntax
             C << op.abs(A)
+
         """
         method_name = "apply"
+        right_literal = None
         extra_message = (
             "apply only accepts UnaryOp with no scalars or BinaryOp with `left` or `right` scalar "
             "or IndexUnaryOp with `right` thunk."
@@ -2341,6 +2590,11 @@ class Matrix(BaseType):
         if isinstance(op, str):
             op = op_from_string(op)
         op, opclass = find_opclass(op)
+        if opclass == "Monoid" and self.dtype._is_udt:
+            # Applying a Monoid applies its BinaryOp. Typing it as that op lets a
+            # literal promote as it would with the BinaryOp, where a Monoid takes
+            # one type and would need the literal converted into the UDT.
+            op, opclass = op.binaryop, "BinaryOp"
         if opclass in {"IndexUnaryOp", "SelectOp"}:
             # Provide default value for index unary
             if right is None:
@@ -2362,7 +2616,7 @@ class Matrix(BaseType):
             expr_repr = None
         elif right is None:
             if type(left) is not Scalar:
-                dtype = self.dtype if self.dtype._is_udt else None
+                left, dtype = _literal_operand(self.dtype, left, op, left=True)
                 try:
                     left = Scalar.from_value(left, dtype, is_cscalar=None, name="")
                 except TypeError:
@@ -2398,7 +2652,8 @@ class Matrix(BaseType):
             expr_repr = "{1.name}.apply({op}, left={0._expr_name})"
         elif left is None:
             if type(right) is not Scalar:
-                dtype = self.dtype if (self.dtype._is_udt and not op.is_positional) else None
+                right_literal = right
+                right, dtype = _literal_operand(self.dtype, right, op)
                 try:
                     right = Scalar.from_value(right, dtype, is_cscalar=None, name="")
                 except TypeError:
@@ -2441,7 +2696,7 @@ class Matrix(BaseType):
             expr_repr = "{0.name}.apply({op}, right={1._expr_name})"
         else:
             raise TypeError("Cannot provide both `left` and `right` to apply")
-        return MatrixExpression(
+        expr = MatrixExpression(
             method_name,
             cfunc_name,
             args,
@@ -2452,6 +2707,8 @@ class Matrix(BaseType):
             at=self._is_transposed,
             bt=self._is_transposed,
         )
+        expr._right_literal = right_literal
+        return expr
 
     def select(self, op, thunk=None):
         """Create a new Matrix by applying ``op`` to each element of the Matrix
@@ -2480,6 +2737,7 @@ class Matrix(BaseType):
 
             # Functional syntax
             C << select.value(A >= 1)
+
         """
         method_name = "select"
         if isinstance(op, str):
@@ -2517,8 +2775,10 @@ class Matrix(BaseType):
 
         if thunk is None:
             thunk = False  # most basic form of 0 when unifying dtypes
+        given = thunk
         if type(thunk) is not Scalar:
-            dtype = self.dtype if (self.dtype._is_udt and not op.is_positional) else None
+            # With a UDT, the thunk becomes an element of it, so it must fit, as in apply.
+            thunk, dtype = _literal_operand(self.dtype, thunk, op)
             try:
                 thunk = Scalar.from_value(thunk, dtype, is_cscalar=None, name="")
             except TypeError:
@@ -2531,6 +2791,7 @@ class Matrix(BaseType):
                     op=op,
                 )
         op = get_typed_op(op, self.dtype, thunk.dtype, is_right_scalar=True, kind="select")
+        op, thunk = _value_select_in_own_type(op, self.dtype, thunk, given)
         self._expect_op(op, ("SelectOp", "IndexUnaryOp"), within=method_name, argname="op")
         if thunk._is_cscalar:
             if thunk.dtype._is_udt:
@@ -2574,6 +2835,7 @@ class Matrix(BaseType):
         .. code-block:: python
 
             w << A.reduce_rowwise(monoid.plus)
+
         """
         method_name = "reduce_rowwise"
         op = get_typed_op(op, self.dtype, kind="binary|aggregator")
@@ -2611,6 +2873,7 @@ class Matrix(BaseType):
         .. code-block:: python
 
             w << A.reduce_columnwise(monoid.plus)
+
         """
         method_name = "reduce_columnwise"
         op = get_typed_op(op, self.dtype, kind="binary|aggregator")
@@ -2629,8 +2892,7 @@ class Matrix(BaseType):
         )
 
     def reduce_scalar(self, op=monoid.plus, *, allow_empty=True):
-        """
-        Reduce all values in the Matrix into a single value using ``op``.
+        """Reduce all values in the Matrix into a single value using ``op``.
 
         See the `Reduce <../user_guide/operations.html#reduce>`__
         section in the User Guide for more details.
@@ -2652,6 +2914,7 @@ class Matrix(BaseType):
         .. code-block:: python
 
             total << A.reduce_scalar(monoid.plus)
+
         """
         method_name = "reduce_scalar"
         op = get_typed_op(op, self.dtype, kind="binary|aggregator")
@@ -2712,6 +2975,7 @@ class Matrix(BaseType):
         .. code-block:: python
 
             C = A.reposition(1, 2).new()
+
         """
         if nrows is None:
             nrows = self._nrows
@@ -2766,7 +3030,11 @@ class Matrix(BaseType):
         Parameters
         ----------
         n : int
-            The exponent must be a positive integer.
+            The exponent must be a nonnegative integer. If n=0, the result will be a diagonal
+            matrix with values equal to the identity of the semiring's binary operator.
+            For example, ``plus_times`` will have diagonal values of 1, which is the
+            identity of ``times``. The binary operator must be associated with a monoid
+            when n=0 so the identity can be determined; otherwise, ValueError is raised.
         op : :class:`~graphblas.core.operator.Semiring`
             Semiring used in the computation
 
@@ -2789,16 +3057,23 @@ class Matrix(BaseType):
             C = A.dup()
             for i in range(1, 4):
                 C << A @ C
+
         """
         method_name = "power"
         if self._nrows != self._ncols:
             raise DimensionMismatch(f"power only works for square Matrix; shape is {self.shape}")
         if (N := maybe_integral(n)) is None:
-            raise TypeError(f"n must be a positive integer; got bad type: {type(n)}")
-        if N <= 0:
-            raise ValueError(f"n must be a positive integer; got: {N}")
+            raise TypeError(f"n must be a nonnegative integer; got bad type: {type(n)}")
+        if N < 0:
+            raise ValueError(f"n must be a nonnegative integer; got: {N}")
         op = get_typed_op(op, self.dtype, kind="semiring")
         self._expect_op(op, "Semiring", within=method_name, argname="op")
+        if N == 0 and op.binaryop.monoid is None:
+            raise ValueError(
+                f"Binary operator of {op} semiring does not have a monoid with an identity. "
+                "When n=0, the result is a diagonal matrix with values equal to the "
+                "identity of the binaryop, so the binaryop must be associated with a monoid."
+            )
         return MatrixExpression(
             "power",
             None,
@@ -2808,6 +3083,120 @@ class Matrix(BaseType):
             ncols=self._ncols,
             dtype=self.dtype,
         )
+
+    def setdiag(self, values, k=0, *, mask=None, accum=None, **opts):
+        """Set k'th diagonal with a Scalar, Vector, or array.
+
+        This is not a built-in GraphBLAS operation. It is implemented as a recipe.
+
+        Parameters
+        ----------
+        values : Vector or list or np.ndarray or scalar
+            New values to assign to the diagonal. The length of Vector and array
+            values must match the size of the diagonal being assigned to.
+        k : int, default=0
+            Which diagonal or off-diagonal to set. For example, set the elements
+            ``A[i, i+k] = values[i]``. The default, k=0, is the main diagonal.
+        mask : Mask, optional
+            Vector or Matrix Mask to control which diagonal elements to set.
+            If it is Matrix Mask, then only the diagonal is used as the mask.
+        accum : Monoid or BinaryOp, optional
+            Operator to use to combine existing diagonal values and new values.
+
+        """
+        if (K := maybe_integral(k)) is None:
+            raise TypeError(f"k must be an integer; got bad type: {type(k)}")
+        k = K
+        if k < 0:
+            if (size := min(self._nrows + k, self._ncols)) <= 0 and k <= -self._nrows:
+                raise IndexError(
+                    f"k={k} is too small; the k'th diagonal is out of range. "
+                    f"Valid k for Matrix with shape {self._nrows}x{self._ncols}: "
+                    f"{-self._nrows} {'<' if self._nrows else '<='} k "
+                    f"{'<' if self._ncols else '<='} {self._ncols}"
+                )
+        elif (size := min(self._ncols - k, self._nrows)) <= 0 and k > 0 and k >= self._ncols:
+            raise IndexError(
+                f"k={k} is too large; the k'th diagonal is out of range. "
+                f"Valid k for Matrix with shape {self._nrows}x{self._ncols}: "
+                f"{-self._nrows} {'<' if self._nrows else '<='} k "
+                f"{'<' if self._ncols else '<='} {self._ncols}"
+            )
+
+        # Convert `values` to Vector if necessary (i.e., it's scalar or array)
+        is_scalar = clear_diag = False
+        if output_type(values) is Vector:
+            v = values
+            clear_diag = accum is None and v._nvals != v._size
+        elif type(values) is Scalar:
+            is_scalar = True
+        else:
+            dtype = _literal_store_dtype(self.dtype, values)
+            try:
+                # Try to make it a Scalar
+                values = Scalar.from_value(values, dtype, is_cscalar=None, name="")
+                is_scalar = True
+            except (TypeError, ValueError):
+                try:
+                    # Else try to make it a numpy array
+                    values, dtype = values_to_numpy_buffer(values, dtype)
+                except Exception:
+                    self._expect_type(
+                        values,
+                        (Scalar, Vector, np.ndarray),
+                        within="setdiag",
+                        argname="values",
+                        extra_message="Literal scalars also accepted.",
+                    )
+                else:
+                    v = Vector.from_dense(values, dtype=dtype, **opts)
+
+        if is_scalar:
+            v = Vector.from_scalar(values, size, **opts)
+        elif v._size != size:
+            raise DimensionMismatch(
+                f"Dimensions not compatible for assigning length {v._size} Vector "
+                f"to {k}'th diagonal of Matrix with shape {self._nrows}x{self._ncols}. "
+                f"The Vector should be size {size}."
+            )
+
+        if mask is not None:
+            mask = _check_mask(mask)
+            if mask.parent.ndim == 2:
+                if mask.parent.shape != self.shape:
+                    raise DimensionMismatch(
+                        "Matrix mask in setdiag is the wrong shape; "
+                        f"expected shape {self._nrows}x{self._ncols}, "
+                        f"got {mask.parent._nrows}x{mask.parent._ncols}"
+                    )
+                if mask.complement:
+                    mval = type(mask)(mask.parent.diag(k)).new(**opts)
+                    mask = mval.S
+                    M = mval.diag()
+                else:
+                    M = select.diag(mask.parent, k).new(**opts)
+            elif mask.parent._size != size:
+                raise DimensionMismatch(
+                    "Vector mask in setdiag is the wrong length; "
+                    f"expected size {size}, got size {mask.parent._size}."
+                )
+            else:
+                if mask.complement:
+                    mask = mask.new(**opts).S
+                M = mask.parent.diag()
+            if M.shape != self.shape:
+                M.resize(self._nrows, self._ncols)
+            mask = type(mask)(M)
+
+        if clear_diag:
+            self(mask=mask, **opts) << select.offdiag(self, k)
+
+        Diag = v.diag(k)
+        if Diag.shape != self.shape:
+            Diag.resize(self._nrows, self._ncols)
+        if mask is None:
+            mask = Diag.S
+        self(accum=accum, mask=mask, **opts) << Diag
 
     ##################################
     # Extract and Assign index methods
@@ -2819,6 +3208,13 @@ class Matrix(BaseType):
             dtype = self.dtype
         else:
             dtype = lookup_dtype(dtype)
+        if dtype is not self.dtype and (dtype._is_udt or self.dtype._is_udt):
+            # See Vector._extract_element: extract in this type, then cast.
+            value = self._extract_element(resolved_indexes, None, opts, is_cscalar=is_cscalar)
+            if result is None:
+                result = Scalar(dtype, is_cscalar=is_cscalar, name=name)
+            result << value
+            return result
         rowidx, colidx = resolved_indexes.indices
         if self._is_transposed:
             rowidx, colidx = colidx, rowidx
@@ -2829,14 +3225,14 @@ class Matrix(BaseType):
             desc = descriptor_lookup(**opts)  # noqa: F841 (keep desc in scope for context)
         if is_cscalar:
             dtype_name = "UDT" if dtype._is_udt else dtype.name
-            if (
-                call(
-                    f"GrB_Matrix_extractElement_{dtype_name}",
-                    [_Pointer(result), self, rowidx.index, colidx.index],
-                )
-                is not NoValue
-            ):
-                result._empty = False
+            # Report an error against this Matrix (not a TransposedMatrix, which has no
+            # error function): a C scalar has no GraphBLAS object to ask.
+            out = _Pointer(result, exc_arg=self._matrix if self._is_transposed else self)
+            info = call(
+                f"GrB_Matrix_extractElement_{dtype_name}", [out, self, rowidx.index, colidx.index]
+            )
+            # `s << A[i, j]` extracts into `s` itself, which may already have a value
+            result._empty = info is NoValue
         else:
             call("GrB_Matrix_extractElement_Scalar", [result, self, rowidx.index, colidx.index])
         return result
@@ -2881,7 +3277,7 @@ class Matrix(BaseType):
     def _assign_element(self, resolved_indexes, value):
         rowidx, colidx = resolved_indexes.indices
         if type(value) is not Scalar:
-            dtype = self.dtype if self.dtype._is_udt else None
+            dtype = _literal_store_dtype(self.dtype, value)
             try:
                 value = Scalar.from_value(value, dtype, is_cscalar=None, name="")
             except TypeError:
@@ -2892,6 +3288,10 @@ class Matrix(BaseType):
                     argname="value",
                     extra_message="Literal scalars also accepted.",
                 )
+        if value.dtype._is_udt or self.dtype._is_udt:
+            # After the conversion: an autocomputed element of another UDT type
+            # arrives here as a Scalar too.
+            value = _cast_for_store(value, self.dtype)
         if value._is_cscalar:
             if value._empty:
                 call("GrB_Matrix_removeElement", [self, rowidx.index, colidx.index])
@@ -2908,6 +3308,8 @@ class Matrix(BaseType):
 
     def _prep_for_assign(self, resolved_indexes, value, mask, is_submask, replace, opts):
         method_name = "__setitem__"
+        if output_type(value) in {Scalar, Vector, Matrix}:
+            value = _cast_for_store(value, self.dtype)
         rowidx, colidx = resolved_indexes.indices
         rowsize = rowidx.size
         rows = rowidx.index
@@ -3075,6 +3477,13 @@ class Matrix(BaseType):
                         within=method_name,
                         extra_message=extra_message,
                     )
+            if mask is not None and mask.parent.ndim != 2:
+                # Matrix value, Vector mask, Matrix index
+                # C(m)[I, J] << A
+                # C[I, J](m) << A
+                # This also catches whole-object updates such as `C(m) << A`
+                # and `C.dup(mask=m)`, which assign with `C(m)[...] = A`.
+                raise TypeError("Unable to use Vector mask on Matrix assignment to a Matrix")
             if is_submask:
                 # C[I, J](M) << A
                 expr_repr = (
@@ -3104,7 +3513,7 @@ class Matrix(BaseType):
             )
         else:
             if type(value) is not Scalar:
-                dtype = self.dtype if self.dtype._is_udt else None
+                dtype = _literal_store_dtype(self.dtype, value)
                 try:
                     value = Scalar.from_value(value, dtype, is_cscalar=None, name="")
                 except (TypeError, ValueError):
@@ -3325,10 +3734,19 @@ class Matrix(BaseType):
 
 
 if backend == "suitesparse":
-    Matrix.ss = class_property(Matrix.ss, ss)
+    # `.ss` is built at each access, not stored on the instance: a stored `ss(self)`
+    # (and its config) refers back to this Matrix through `_parent`, and that
+    # reference cycle keeps the Matrix and its GraphBLAS data alive until the cyclic
+    # garbage collector runs (gh-559). On the class, `Matrix.ss` is the `ss` class,
+    # for its `import_*` classmethods.
+    def _ss(self):
+        return ss(self)
+
+    _ss.__name__ = _ss.__qualname__ = "ss"
+    Matrix.ss = class_property(property(_ss), ss)
 else:
     Matrix.ss = class_property(
-        Matrix.ss, 'ss attribute is only available with "suitesparse" backend', exceptional=True
+        property(), 'ss attribute is only available with "suitesparse" backend', exceptional=True
     )
 
 
@@ -3377,6 +3795,7 @@ class MatrixExpression(BaseExpression):
     ndim = 2
     output_type = Matrix
     _is_transposed = False
+    __networkx_backend__ = "graphblas"
     __networkx_plugin__ = "graphblas"
 
     def __init__(
@@ -3496,7 +3915,6 @@ class MatrixExpression(BaseExpression):
     to_dense = wrapdoc(Matrix.to_dense)(property(automethods.to_dense))
     to_dicts = wrapdoc(Matrix.to_dicts)(property(automethods.to_dicts))
     to_edgelist = wrapdoc(Matrix.to_edgelist)(property(automethods.to_edgelist))
-    to_values = wrapdoc(Matrix.to_values)(property(automethods.to_values))
     wait = wrapdoc(Matrix.wait)(property(automethods.wait))
     # These raise exceptions
     __array__ = Matrix.__array__
@@ -3520,6 +3938,7 @@ class MatrixIndexExpr(AmbiguousAssignOrExtract):
     ndim = 2
     output_type = Matrix
     _is_transposed = False
+    __networkx_backend__ = "graphblas"
     __networkx_plugin__ = "graphblas"
 
     def __init__(self, parent, resolved_indexes, nrows, ncols, order):
@@ -3598,7 +4017,6 @@ class MatrixIndexExpr(AmbiguousAssignOrExtract):
     to_dense = wrapdoc(Matrix.to_dense)(property(automethods.to_dense))
     to_dicts = wrapdoc(Matrix.to_dicts)(property(automethods.to_dicts))
     to_edgelist = wrapdoc(Matrix.to_edgelist)(property(automethods.to_edgelist))
-    to_values = wrapdoc(Matrix.to_values)(property(automethods.to_values))
     wait = wrapdoc(Matrix.wait)(property(automethods.wait))
     # These raise exceptions
     __array__ = Matrix.__array__
@@ -3622,6 +4040,8 @@ class TransposedMatrix:
     ndim = 2
     _is_scalar = False
     _is_transposed = True
+    __array_priority__ = BaseType.__array_priority__  # numpy's operators defer to ours
+    __networkx_backend__ = "graphblas"
     __networkx_plugin__ = "graphblas"
 
     def __init__(self, matrix):
@@ -3677,13 +4097,6 @@ class TransposedMatrix:
         )
         return cols, rows, vals
 
-    @wrapdoc(Matrix.to_values)
-    def to_values(self, dtype=None, *, rows=True, columns=True, values=True, sort=True):
-        rows, cols, vals = self._matrix.to_values(
-            dtype, rows=rows, columns=columns, values=values, sort=sort
-        )
-        return cols, rows, vals
-
     @wrapdoc(Matrix.diag)
     def diag(self, k=0, dtype=None, *, name=None, **opts):
         return self._matrix.diag(-k, dtype, name=name, **opts)
@@ -3691,6 +4104,11 @@ class TransposedMatrix:
     @property
     def _carg(self):
         return self._matrix.gb_obj[0]
+
+    @property
+    def _exc_arg(self):
+        # check_status reports an error against the Matrix: GraphBLAS has no transposed type
+        return self._matrix
 
     @property
     def name(self):
@@ -3748,6 +4166,12 @@ class TransposedMatrix:
     reposition = Matrix.reposition
     power = Matrix.power
 
+    _ewise_add = Matrix._ewise_add
+    _ewise_mult = Matrix._ewise_mult
+    _ewise_union = Matrix._ewise_union
+    _mxv = Matrix._mxv
+    _mxm = Matrix._mxm
+
     # Operator sugar
     __or__ = Matrix.__or__
     __ror__ = Matrix.__ror__
@@ -3778,6 +4202,7 @@ class TransposedMatrix:
     _extract_element = Matrix._extract_element
     _prep_for_extract = Matrix._prep_for_extract
     __eq__ = Matrix.__eq__
+    __hash__ = None
     __bool__ = Matrix.__bool__
     __getitem__ = Matrix.__getitem__
     __contains__ = Matrix.__contains__

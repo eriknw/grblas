@@ -14,7 +14,7 @@ def to_awkward(A, format=None):
     ----------
     A : Matrix or Vector
         GraphBLAS object to be converted
-    format : str {'csr', 'csc', 'hypercsr', 'hypercsc', 'vec}
+    format : str {'csr', 'csc', 'hypercsr', 'hypercsc', 'vec'}
         Default format is csr for Matrix; vec for Vector
 
     The Awkward Array will have top-level attributes based on format:
@@ -28,19 +28,10 @@ def to_awkward(A, format=None):
     awkward.Array
 
     """
-    try:
-        # awkward version 1
-        # MAINT: we can probably drop awkward v1 at the end of 2024 or 2025
-        import awkward._v2 as ak
-        from awkward._v2.forms.listoffsetform import ListOffsetForm
-        from awkward._v2.forms.numpyform import NumpyForm
-        from awkward._v2.forms.recordform import RecordForm
-    except ImportError:
-        # awkward version 2
-        import awkward as ak
-        from awkward.forms.listoffsetform import ListOffsetForm
-        from awkward.forms.numpyform import NumpyForm
-        from awkward.forms.recordform import RecordForm
+    import awkward as ak
+    from awkward.forms.listoffsetform import ListOffsetForm
+    from awkward.forms.numpyform import NumpyForm
+    from awkward.forms.recordform import RecordForm
 
     out_type = output_type(A)
     if format is None:
@@ -154,6 +145,7 @@ def from_awkward(A, *, name=None):
     function. If attempting to convert an arbitrary `awkward-array`,
     make sure that the top-level attributes and parameters contain
     the expected values.
+
     """
     params = A.layout.parameters
     if missing := {"format", "shape"} - params.keys():

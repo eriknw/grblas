@@ -1,13 +1,17 @@
+import numpy as np
+
 from .. import backend, binary
 from ..dtypes import BOOL
+from ..exceptions import DimensionMismatch
 from ..monoid import land, lor
 from ..semiring import any_pair
-from . import automethods, utils
+from . import automethods, recorder, utils
 from .base import _expect_op, _expect_type
 from .expr import InfixExprBase
+from .literals import _LITERAL_KINDS, _literal_operand
 from .mask import Mask
 from .matrix import Matrix, MatrixExpression, TransposedMatrix
-from .scalar import Scalar, ScalarExpression
+from .scalar import Scalar, ScalarExpression, _literal_scalar
 from .utils import output_type, wrapdoc
 from .vector import Vector, VectorExpression
 
@@ -15,15 +19,26 @@ InfixExprBase._expect_op = _expect_op
 InfixExprBase._expect_type = _expect_type
 
 
+def _typed_operands(self, op):
+    """Return the operands of ``self``, with a literal typed for ``op`` and the other operand."""
+    left, right = self.left, self.right
+    if _is_literal(left):
+        left = _literal_scalar(right, left, op, within=self.method_name, argname="left")
+    elif _is_literal(right):
+        right = _literal_scalar(left, right, op, within=self.method_name, argname="right")
+    return left, right
+
+
 def _ewise_add_to_expr(self):
     if self._expr is not None:
         return self._expr
-    if self.left.dtype == BOOL and self.right.dtype == BOOL:
-        self._expr = self.left.ewise_add(self.right, lor)
+    left, right = _typed_operands(self, lor)
+    if left.dtype == BOOL and right.dtype == BOOL:
+        self._expr = left.ewise_add(right, lor)
         return self._expr
     raise TypeError(
         "Bad dtypes for `x | y`!  Automatic computation of `x | y` infix expressions is only valid "
-        f"for BOOL dtypes.  The argument dtypes are {self.left.dtype} and {self.right.dtype}.\n\n"
+        f"for BOOL dtypes.  The argument dtypes are {left.dtype} and {right.dtype}.\n\n"
         "When auto-computed for boolean dtypes, `x | y` performs ewise_add (union) using LOR.\n\n"
         "Typical usage is to create an ewise_add expression such as `monoid.plus(x | y)`."
     )
@@ -32,16 +47,29 @@ def _ewise_add_to_expr(self):
 def _ewise_mult_to_expr(self):
     if self._expr is not None:
         return self._expr
-    if self.left.dtype == BOOL and self.right.dtype == BOOL:
-        self._expr = self.left.ewise_mult(self.right, land)
+    left, right = _typed_operands(self, land)
+    if left.dtype == BOOL and right.dtype == BOOL:
+        self._expr = left.ewise_mult(right, land)
         return self._expr
     raise TypeError(
         "Bad dtypes for `x & y`!  Automatic computation of `x & y` infix expressions is only valid "
-        f"for BOOL dtypes.  The argument dtypes are {self.left.dtype} and {self.right.dtype}.\n\n"
+        f"for BOOL dtypes.  The argument dtypes are {left.dtype} and {right.dtype}.\n\n"
         "When auto-computed for boolean dtypes, `x & y` performs ewise_mult (intersection) using "
         "LAND.\n\n"
         "Typical usage is to create an ewise_mult expression such as `monoid.times(x & y)`."
     )
+
+
+def _is_literal(operand):
+    """Whether an operand of an infix expression is a literal, which only a Scalar takes."""
+    return output_type(operand) not in {Scalar, Vector, Matrix, TransposedMatrix}
+
+
+def _operand_name(operand, *, html=False):
+    if _is_literal(operand):
+        # As in `s & 1`; it shows its value, as an unnamed Scalar does
+        return repr(operand)
+    return operand._name_html if html else operand.name
 
 
 class ScalarInfixExpr(InfixExprBase):
@@ -68,6 +96,23 @@ class ScalarInfixExpr(InfixExprBase):
     @property
     def is_grbscalar(self):
         return not self.is_cscalar
+
+    def _format_expr(self):
+        return f"{_operand_name(self.left)} {self._infix} {_operand_name(self.right)}"
+
+    def _format_expr_html(self):
+        left = _operand_name(self.left, html=True)
+        right = _operand_name(self.right, html=True)
+        return f"{left} {self._infix} {right}"
+
+    def _call_left(self, method_name, *args, **kwargs):
+        if _is_literal(self.left):
+            # A literal stays on the left: `binary.minus(1 & s)` is `1 - s`. Scalar's method
+            # types it to go with `s` once the op is known, as it types a literal on the right.
+            return getattr(Scalar, method_name)(self.left, self.right, *args, **kwargs)
+        return super()._call_left(method_name, *args, **kwargs)
+
+    __hash__ = None
 
     # Begin auto-generated code: Scalar
     __and__ = wrapdoc(Scalar.__and__)(property(automethods.__and__))
@@ -125,6 +170,25 @@ class ScalarEwiseAddExpr(ScalarInfixExpr):
 
     _to_expr = _ewise_add_to_expr
 
+    # Allow e.g. `plus(x | y | z)`
+    __or__ = Scalar.__or__
+    __ror__ = Scalar.__ror__
+    _ewise_add = Scalar._ewise_add
+    _ewise_union = Scalar._ewise_union
+
+    # Don't allow e.g. `plus(x | y & z)`
+    def __and__(self, other):
+        raise TypeError(
+            "Cannot mix `&` (ewise_mult) into an `|` (ewise_add) infix chain due to Python"
+            " operator precedence. Use explicit method calls instead."
+        )
+
+    def __rand__(self, other):
+        raise TypeError(
+            "Cannot mix `&` (ewise_mult) into an `|` (ewise_add) infix chain due to Python"
+            " operator precedence. Use explicit method calls instead."
+        )
+
 
 class ScalarEwiseMultExpr(ScalarInfixExpr):
     __slots__ = ()
@@ -133,6 +197,24 @@ class ScalarEwiseMultExpr(ScalarInfixExpr):
     _infix = "&"
 
     _to_expr = _ewise_mult_to_expr
+
+    # Allow e.g. `plus(x & y & z)`
+    __and__ = Scalar.__and__
+    __rand__ = Scalar.__rand__
+    _ewise_mult = Scalar._ewise_mult
+
+    # Don't allow e.g. `plus(x | y & z)`
+    def __or__(self, other):
+        raise TypeError(
+            "Cannot mix `|` (ewise_add) into an `&` (ewise_mult) infix chain due to Python"
+            " operator precedence. Use explicit method calls instead."
+        )
+
+    def __ror__(self, other):
+        raise TypeError(
+            "Cannot mix `|` (ewise_add) into an `&` (ewise_mult) infix chain due to Python"
+            " operator precedence. Use explicit method calls instead."
+        )
 
 
 class ScalarMatMulExpr(ScalarInfixExpr):
@@ -210,7 +292,6 @@ class VectorInfixExpr(InfixExprBase):
     to_coo = wrapdoc(Vector.to_coo)(property(automethods.to_coo))
     to_dense = wrapdoc(Vector.to_dense)(property(automethods.to_dense))
     to_dict = wrapdoc(Vector.to_dict)(property(automethods.to_dict))
-    to_values = wrapdoc(Vector.to_values)(property(automethods.to_values))
     vxm = wrapdoc(Vector.vxm)(property(automethods.vxm))
     wait = wrapdoc(Vector.wait)(property(automethods.wait))
     # These raise exceptions
@@ -238,6 +319,15 @@ class VectorEwiseAddExpr(VectorInfixExpr):
 
     _to_expr = _ewise_add_to_expr
 
+    # Allow e.g. `plus(x | y | z)`
+    __or__ = Vector.__or__
+    __ror__ = Vector.__ror__
+    _ewise_add = Vector._ewise_add
+    _ewise_union = Vector._ewise_union
+    # Don't allow e.g. `plus(x | y & z)`
+    __and__ = ScalarEwiseAddExpr.__and__  # raises
+    __rand__ = ScalarEwiseAddExpr.__rand__  # raises
+
 
 class VectorEwiseMultExpr(VectorInfixExpr):
     __slots__ = ()
@@ -246,6 +336,14 @@ class VectorEwiseMultExpr(VectorInfixExpr):
     _infix = "&"
 
     _to_expr = _ewise_mult_to_expr
+
+    # Allow e.g. `plus(x & y & z)`
+    __and__ = Vector.__and__
+    __rand__ = Vector.__rand__
+    _ewise_mult = Vector._ewise_mult
+    # Don't allow e.g. `plus(x | y & z)`
+    __or__ = ScalarEwiseMultExpr.__or__  # raises
+    __ror__ = ScalarEwiseMultExpr.__ror__  # raises
 
 
 class VectorMatMulExpr(VectorInfixExpr):
@@ -258,6 +356,11 @@ class VectorMatMulExpr(VectorInfixExpr):
         self.method_name = method_name
         self._size = size
 
+    __matmul__ = Vector.__matmul__
+    __rmatmul__ = Vector.__rmatmul__
+    _inner = Vector._inner
+    _vxm = Vector._vxm
+
 
 utils._output_types[VectorEwiseAddExpr] = Vector
 utils._output_types[VectorEwiseMultExpr] = Vector
@@ -269,6 +372,7 @@ class MatrixInfixExpr(InfixExprBase):
     ndim = 2
     output_type = MatrixExpression
     _is_transposed = False
+    __networkx_backend__ = "graphblas"
     __networkx_plugin__ = "graphblas"
 
     def __init__(self, left, right, order=None):
@@ -348,7 +452,6 @@ class MatrixInfixExpr(InfixExprBase):
     to_dense = wrapdoc(Matrix.to_dense)(property(automethods.to_dense))
     to_dicts = wrapdoc(Matrix.to_dicts)(property(automethods.to_dicts))
     to_edgelist = wrapdoc(Matrix.to_edgelist)(property(automethods.to_edgelist))
-    to_values = wrapdoc(Matrix.to_values)(property(automethods.to_values))
     wait = wrapdoc(Matrix.wait)(property(automethods.wait))
     # These raise exceptions
     __array__ = Matrix.__array__
@@ -375,6 +478,15 @@ class MatrixEwiseAddExpr(MatrixInfixExpr):
 
     _to_expr = _ewise_add_to_expr
 
+    # Allow e.g. `plus(x | y | z)`
+    __or__ = Matrix.__or__
+    __ror__ = Matrix.__ror__
+    _ewise_add = Matrix._ewise_add
+    _ewise_union = Matrix._ewise_union
+    # Don't allow e.g. `plus(x | y & z)`
+    __and__ = VectorEwiseAddExpr.__and__  # raises
+    __rand__ = VectorEwiseAddExpr.__rand__  # raises
+
 
 class MatrixEwiseMultExpr(MatrixInfixExpr):
     __slots__ = ()
@@ -383,6 +495,14 @@ class MatrixEwiseMultExpr(MatrixInfixExpr):
     _infix = "&"
 
     _to_expr = _ewise_mult_to_expr
+
+    # Allow e.g. `plus(x & y & z)`
+    __and__ = Matrix.__and__
+    __rand__ = Matrix.__rand__
+    _ewise_mult = Matrix._ewise_mult
+    # Don't allow e.g. `plus(x | y & z)`
+    __or__ = VectorEwiseMultExpr.__or__  # raises
+    __ror__ = VectorEwiseMultExpr.__ror__  # raises
 
 
 class MatrixMatMulExpr(MatrixInfixExpr):
@@ -396,10 +516,55 @@ class MatrixMatMulExpr(MatrixInfixExpr):
         self._nrows = nrows
         self._ncols = ncols
 
+    __matmul__ = Matrix.__matmul__
+    __rmatmul__ = Matrix.__rmatmul__
+    _mxm = Matrix._mxm
+    _mxv = Matrix._mxv
+
 
 utils._output_types[MatrixEwiseAddExpr] = Matrix
 utils._output_types[MatrixEwiseMultExpr] = Matrix
 utils._output_types[MatrixMatMulExpr] = Matrix
+
+
+def _dummy(obj):
+    with recorder.skip_record:
+        return output_type(obj)(BOOL, *obj.shape, name="")
+
+
+def _mismatched(left, right, method, op):
+    # Create dummy expression to raise on incompatible dimensions
+    getattr(_dummy(left) if isinstance(left, InfixExprBase) else left, method)(
+        _dummy(right) if isinstance(right, InfixExprBase) else right, op
+    )
+    raise DimensionMismatch  # pragma: no cover
+
+
+def _check_literal(scalar, value, *, within, argname):
+    """Raise TypeError now if ``value`` cannot be a literal operand with ``scalar``, as ``+`` does.
+
+    How a literal is typed depends on the op (``literals._literal_operand``), which
+    comes later, so here it is typed as ``==`` types it, the op that takes the most
+    literals, and dropped. A Python number is always a literal, so it is not checked.
+    Nor is a literal with an infix expression, which has no dtype until an op is
+    applied: ``(s & t) & object()`` raises only then.
+    """
+    if type(value) in _LITERAL_KINDS or isinstance(scalar, ScalarInfixExpr):
+        return
+    value, dtype = _literal_operand(scalar.dtype, value, binary.eq)
+    try:
+        # A float too large for a float32 leaf warns once, when the op types the literal
+        with np.errstate(over="ignore"):
+            Scalar.from_value(value, dtype, is_cscalar=False, name="")
+    except TypeError:
+        _expect_type(
+            scalar,
+            value,
+            Scalar,
+            within=within,
+            argname=argname,
+            extra_message="Literal scalars also accepted.",
+        )
 
 
 def _ewise_infix_expr(left, right, *, method, within):
@@ -408,37 +573,44 @@ def _ewise_infix_expr(left, right, *, method, within):
 
     types = {Vector, Matrix, TransposedMatrix}
     if left_type in types and right_type in types:
-        # Create dummy expression to check compatibility of dimensions, etc.
-        expr = getattr(left, method)(right, binary.any)
-        if expr.output_type is Vector:
-            if method == "ewise_mult":
-                return VectorEwiseMultExpr(left, right)
-            return VectorEwiseAddExpr(left, right)
+        if left_type is Vector:
+            if right_type is Vector:
+                if left._size != right._size:
+                    _mismatched(left, right, method, binary.first)
+                if method == "ewise_mult":
+                    return VectorEwiseMultExpr(left, right)
+                return VectorEwiseAddExpr(left, right)
+            if left._size != right._nrows:
+                _mismatched(left, right, method, binary.first)
+        elif right_type is Vector:
+            if left._ncols != right._size:
+                _mismatched(left, right, method, binary.first)
+        elif left.shape != right.shape:
+            _mismatched(left, right, method, binary.first)
         if method == "ewise_mult":
             return MatrixEwiseMultExpr(left, right)
         return MatrixEwiseAddExpr(left, right)
+
     if within == "__or__" and isinstance(right, Mask):
         return right.__ror__(left)
     if within == "__and__" and isinstance(right, Mask):
         return right.__rand__(left)
     if left_type in types:
         left._expect_type(right, tuple(types), within=within, argname="right")
-    elif right_type in types:
+    if right_type in types:
         right._expect_type(left, tuple(types), within=within, argname="left")
-    elif left_type is Scalar:
-        # Create dummy expression to check compatibility of dimensions, etc.
-        expr = getattr(left, method)(right, binary.any)
+    if left_type is Scalar or right_type is Scalar:
+        # A literal operand stays a literal, on its own side, until an op types it
+        if left_type is not Scalar:
+            _check_literal(right, left, within=within, argname="left")
+        elif right_type is not Scalar:
+            _check_literal(left, right, within=within, argname="right")
         if method == "ewise_mult":
             return ScalarEwiseMultExpr(left, right)
         return ScalarEwiseAddExpr(left, right)
-    elif right_type is Scalar:
-        # Create dummy expression to check compatibility of dimensions, etc.
-        expr = getattr(right, method)(left, binary.any)
-        if method == "ewise_mult":
-            return ScalarEwiseMultExpr(right, left)
-        return ScalarEwiseAddExpr(right, left)
-    else:  # pragma: no cover (sanity)
-        raise TypeError(f"Bad types for ewise infix: {type(left).__name__}, {type(right).__name__}")
+    raise TypeError(  # pragma: no cover (sanity)
+        f"Bad types for ewise infix: {type(left).__name__}, {type(right).__name__}"
+    )
 
 
 def _matmul_infix_expr(left, right, *, within):
@@ -447,55 +619,55 @@ def _matmul_infix_expr(left, right, *, within):
 
     if left_type is Vector:
         if right_type is Matrix or right_type is TransposedMatrix:
-            method = "vxm"
-        elif right_type is Vector:
-            method = "inner"
-        else:
-            right = left._expect_type(
-                right,
-                (Matrix, TransposedMatrix),
-                within=within,
-                argname="right",
-            )
-    elif left_type is Matrix or left_type is TransposedMatrix:
+            if left._size != right._nrows:
+                _mismatched(left, right, "vxm", any_pair[BOOL])
+            return VectorMatMulExpr(left, right, method_name="vxm", size=right._ncols)
         if right_type is Vector:
-            method = "mxv"
-        elif right_type is Matrix or right_type is TransposedMatrix:
-            method = "mxm"
-        else:
-            right = left._expect_type(
-                right,
-                (Vector, Matrix, TransposedMatrix),
-                within=within,
-                argname="right",
-            )
-    elif right_type is Vector:
-        left = right._expect_type(
+            if left._size != right._size:
+                _mismatched(left, right, "inner", any_pair[BOOL])
+            return ScalarMatMulExpr(left, right)
+        left._expect_type(
+            right,
+            (Matrix, TransposedMatrix, Vector),
+            within=within,
+            argname="right",
+        )
+    if left_type is Matrix or left_type is TransposedMatrix:
+        if right_type is Vector:
+            if left._ncols != right._size:
+                _mismatched(left, right, "mxv", any_pair[BOOL])
+            return VectorMatMulExpr(left, right, method_name="mxv", size=left._nrows)
+        if right_type is Matrix or right_type is TransposedMatrix:
+            if left._ncols != right._nrows:
+                _mismatched(left, right, "mxm", any_pair[BOOL])
+            return MatrixMatMulExpr(left, right, nrows=left._nrows, ncols=right._ncols)
+        left._expect_type(
+            right,
+            (Vector, Matrix, TransposedMatrix),
+            within=within,
+            argname="right",
+        )
+    if right_type is Vector:
+        right._expect_type(
             left,
             (Matrix, TransposedMatrix),
             within=within,
             argname="left",
         )
-    elif right_type is Matrix or right_type is TransposedMatrix:
-        left = right._expect_type(
+    if right_type is Matrix or right_type is TransposedMatrix:
+        right._expect_type(
             left,
             (Vector, Matrix, TransposedMatrix),
             within=within,
             argname="left",
         )
-    else:  # pragma: no cover (sanity)
-        raise TypeError(
-            f"Bad types for matmul infix: {type(left).__name__}, {type(right).__name__}"
-        )
+    raise TypeError(  # pragma: no cover (sanity)
+        f"Bad types for matmul infix: {type(left).__name__}, {type(right).__name__}"
+    )
 
-    # Create dummy expression to check compatibility of dimensions, etc.
-    expr = getattr(left, method)(right, any_pair[bool])
-    if expr.output_type is Vector:
-        return VectorMatMulExpr(left, right, method_name=method, size=expr._size)
-    if expr.output_type is Matrix:
-        return MatrixMatMulExpr(left, right, nrows=expr._nrows, ncols=expr._ncols)
-    return ScalarMatMulExpr(left, right)
 
+_ewise_add_expr_types = (MatrixEwiseAddExpr, VectorEwiseAddExpr, ScalarEwiseAddExpr)
+_ewise_mult_expr_types = (MatrixEwiseMultExpr, VectorEwiseMultExpr, ScalarEwiseMultExpr)
 
 # Import infixmethods, which has side effects
 from . import infixmethods  # noqa: E402, F401 isort:skip

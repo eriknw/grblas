@@ -4,6 +4,8 @@ Input/Output
 
 There are several ways to get data into and out of python-graphblas.
 
+.. _from-to-values:
+
 From/To Values
 --------------
 
@@ -29,6 +31,7 @@ array will match the collection dtype.
     v = gb.Vector.from_coo([1, 3, 6], [2, 3, 4], float, size=10)
 
 .. csv-table::
+    :class: matrix
     :header: 0,1,2,3,4,5,6,7,8,9,10
 
     ,2.0,,3.0,,,4.0,,,
@@ -50,7 +53,11 @@ A python-graphblas Matrix can be created from a NetworkX graph using ``gb.io.fro
 The dtype and weight label can be specified. A list of nodes can also be provided to only pull out a subset
 of the NetworkX graph.
 
-``gb.io.to_networkx()`` goes the other direction. It always returns a DiGraph with weights labelled as "weight".
+``gb.io.to_networkx()`` goes the other direction for a square Matrix. It returns a DiGraph with a
+node for each index, including the indices with no edges. The values are stored in the edge
+attribute named by ``edge_attribute``: "weight" by default, or ``None`` to leave them out. A Matrix
+with huge dimensions, such as a hypersparse one, has too many indices to make each a node: pass
+``create_isolates=False`` to make nodes only of the indices that have edges.
 
 
 Scipy.Sparse
@@ -135,7 +142,7 @@ Matrix Market files
 
 The `Matrix Market file format <https://math.nist.gov/MatrixMarket/formats.html>`_ is a common
 file format for storing sparse arrays in human-readable ASCII.
-Matrix Market files--also called MM files--often use ".mtx" file extension.
+Matrix Market files (also called MM files) often use ".mtx" file extension.
 For example, many datasets in MM format can be found in `the SuiteSparse Matrix Collection <https://sparse.tamu.edu/>`_.
 
 Use ``gb.io.mmread()`` to read a Matrix Market file to a python-graphblas Matrix,
@@ -143,5 +150,3 @@ and ``gb.io.mmwrite()`` to write a Matrix to a Matrix Market file.
 These names match the equivalent functions in `scipy.sparse <https://docs.scipy.org/doc/scipy/reference/generated/scipy.io.mmread.html>`_.
 
 ``scipy`` is required to be installed to read Matrix Market files.
-If ``fast_matrix_market`` is installed, it will be used by default for
-`much better performance <https://github.com/alugowski/fast_matrix_market>`_.

@@ -3,15 +3,26 @@
 # Use, adjust, copy/paste, etc. as necessary to answer your questions.
 # This may be helpful when updating dependency versions in CI.
 # Tip: add `--json` for more information.
-conda search 'numpy[channel=conda-forge]>=1.25.1'
-conda search 'pandas[channel=conda-forge]>=2.0.3'
-conda search 'scipy[channel=conda-forge]>=1.11.1'
-conda search 'networkx[channel=conda-forge]>=3.1'
-conda search 'awkward[channel=conda-forge]>=2.3.1'
-conda search 'sparse[channel=conda-forge]>=0.14.0'
-conda search 'fast_matrix_market[channel=conda-forge]>=1.7.2'
-conda search 'numba[channel=conda-forge]>=0.57.1'
+#
+# When updating versions throughout the repo (CI, pyproject.toml, pre-commit, etc.),
+# also update these version numbers to match the latest versions we currently test.
+#
+# scripts/audit_pypi_versions.py and scripts/audit_conda_versions.py ask the same
+# questions automatically, and also check the pools and tables in ci_pick_versions.py
+# against what is published. The "Audit dependency versions" workflow runs both weekly.
+conda search 'flake8-bugbear[channel=conda-forge]>=26.10.27'
+conda search 'flake8-simplify[channel=conda-forge]>=0.31.1'
+conda search 'numpy[channel=conda-forge]>=2.5'
+# ci_pick_versions.py caps an unpinned pandas below 3.1 for now (see its MAINT note).
+conda search 'pandas[channel=conda-forge]>=3.0'
+conda search 'scipy[channel=conda-forge]>=1.18'
+conda search 'networkx[channel=conda-forge]>=3.7'
+conda search 'awkward[channel=conda-forge]>=2.14'
+conda search 'sparse[channel=conda-forge]>=0.19'
+# fast_matrix_market is deprecated (no longer maintained; last supported Python is 3.12)
+conda search 'numba[channel=conda-forge]>=0.68'
 conda search 'pyyaml[channel=conda-forge]>=6.0'
-conda search 'flake8-bugbear[channel=conda-forge]>=23.7.10'
-conda search 'flake8-simplify[channel=conda-forge]>=0.20.0'
-# conda search 'python[channel=conda-forge]>=3.8 *pypy*'
+# matplotlib is installed unpinned for the notebooks job.
+conda search 'matplotlib-base[channel=conda-forge]>=3.11'
+conda search 'python-suitesparse-graphblas[channel=conda-forge]>=10.5.2'
+# conda search 'python[channel=conda-forge]>=3.12 *pypy*'
