@@ -56,6 +56,7 @@ _matrix_get = lib.GrB_Matrix_get_INT32
 _matrix_set = lib.GrB_Matrix_set_INT32
 _VALUES = {"rowwise": lib.GrB_ROWMAJOR, "columnwise": _COLMAJOR}
 _recorded_args = {}  # named C scalars for a Recorder; see _record_set
+_MATRIX_TYPES = ()  # (Matrix, TransposedMatrix), set by core/matrix.py, which imports this
 
 # The functions below read ``config.config``, the dict behind ``config.get``, which is
 # about 70 ns faster per read. donfig stores the keys with the underscores of
@@ -191,30 +192,52 @@ def _vote(matrix, rule):
 def resolve_orientation(order=None, inputs=(), shape=None):
     """Return the orientation of a new Matrix, or None to keep what the C library gives.
 
-    ``order`` is the caller's ``order=`` argument. ``inputs`` are the operation's Matrix
-    and TransposedMatrix inputs; the caller leaves out Vectors, Scalars and masks.
+    ``order`` is the caller's ``order=`` argument. ``inputs`` are the operation's
+    arguments; only Matrix and TransposedMatrix ones vote, and the caller leaves out masks.
     ``shape`` is the new Matrix's ``(nrows, ncols)``, when the caller knows it.
+
+    This runs for every new Matrix, so it inlines ``_vote``, ``propagates`` and
+    ``default_orientation`` for their common cases.
     """
     if order is not None:
         return parse_order(order)
     if shape is not None and (shape[0] == 1 or shape[1] == 1):
         return None
-    if inputs and propagates():
-        rule = TRANSPOSED_VOTE
-        first = agreed = None
-        for x in inputs:
-            vote = _vote(x, rule)
-            if vote is None:
-                continue
-            if MIXED_VOTE == "first":
-                return vote
-            if first is None:
-                first = agreed = vote
-            elif vote != agreed:
-                agreed = None
-                break
-        if agreed is not None:
-            return agreed
+    if inputs:
+        prop = config.config.get("propagate_orientation")
+        if prop is not True and prop is not False:
+            prop = propagates()
+        if prop:
+            rule = TRANSPOSED_VOTE
+            first_only = MIXED_VOTE == "first"
+            agreed = None
+            for x in inputs:
+                if not isinstance(x, _MATRIX_TYPES) or x._nrows == 1 or x._ncols == 1:
+                    continue
+                if x._is_transposed:
+                    if rule == "abstain":
+                        continue
+                    flip = rule == "effective"
+                    matrix = x._matrix
+                else:
+                    flip = False
+                    matrix = x
+                val = ffi.new("int32_t*")
+                if status := _matrix_get(matrix.gb_obj[0], val, _HINT):
+                    check_status(status, matrix)  # pragma: no cover (safety)
+                vote = "columnwise" if (val[0] == _COLMAJOR) != flip else "rowwise"
+                if first_only:
+                    return vote
+                if agreed is None:
+                    agreed = vote
+                elif vote != agreed:
+                    agreed = None  # mixed: the default decides
+                    break
+            if agreed is not None:
+                return agreed
+    val = config.config.get("matrix_orientation")
+    if val is None or val in _ORIENTATIONS:
+        return val
     return default_orientation()
 
 

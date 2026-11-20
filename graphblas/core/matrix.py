@@ -13,7 +13,9 @@ from ..exceptions import (
     check_status,
     check_status_carg,
 )
-from . import _supports_udfs, automethods, ffi, lib, utils
+from . import _supports_udfs, automethods, ffi, lib
+from . import orientation as _orientation_rules
+from . import utils
 from .base import BaseExpression, BaseType, _is_recording, call
 from .descriptor import lookup as descriptor_lookup
 from .dtypes import _raise_dtype_or_arraylike
@@ -30,7 +32,12 @@ from .operator import (
 )
 from .operator.select import _value_select_in_own_type
 from .orientation import (
+    _HINT,
     _ORIENTATIONS,
+)
+from .orientation import _VALUES as _ORIENTATION_VALUES
+from .orientation import (
+    _matrix_set,
     get_orientation,
     keeps_input_orientation,
     like,
@@ -265,7 +272,11 @@ class Matrix(BaseType):
         if orientation is None:
             orientation = resolve_orientation(None, shape=(self._nrows, self._ncols))
         if orientation is not None:
-            set_new_orientation(self, orientation)
+            # set_new_orientation, inlined for every new Matrix
+            if _is_recording():
+                set_new_orientation(self, orientation)
+            elif status := _matrix_set(self.gb_obj[0], _ORIENTATION_VALUES[orientation], _HINT):
+                check_status(status, self)  # pragma: no cover (safety)
         return self
 
     @classmethod
@@ -3962,18 +3973,13 @@ class MatrixExpression(BaseExpression):
     def construct_output(self, dtype=None, *, order=None, name=None):
         if dtype is None:
             dtype = self.dtype
-        return Matrix(dtype, self._nrows, self._ncols, order=self._orientation(order), name=name)
+        # A custom recipe's function and arguments tuple, last in args, do not vote
+        order = resolve_orientation(order, self.args, (self._nrows, self._ncols))
+        return Matrix(dtype, self._nrows, self._ncols, order=order, name=name)
 
     def _orientation(self, order):
         """The orientation of a new Matrix computed from this expression."""
-        if order is not None:
-            return parse_order(order)
-        # A custom recipe's function and arguments tuple, last in args, are not matrices
-        return resolve_orientation(
-            None,
-            [x for x in self.args if isinstance(x, _MATRIX_TYPES)],
-            shape=(self._nrows, self._ncols),
-        )
+        return resolve_orientation(order, self.args, (self._nrows, self._ncols))
 
     def _orient_cached(self, value, order):
         """Give the value autocompute cached the orientation a new Matrix would get."""
@@ -4385,7 +4391,7 @@ utils._output_types[MatrixExpression] = Matrix
 utils._output_types[TransposedMatrix] = TransposedMatrix
 
 
-_MATRIX_TYPES = (Matrix, TransposedMatrix)  # the inputs that vote; see resolve_orientation
+_orientation_rules._MATRIX_TYPES = (Matrix, TransposedMatrix)  # the inputs that vote
 
 
 # Import infix to import infixmethods, which has side effects
