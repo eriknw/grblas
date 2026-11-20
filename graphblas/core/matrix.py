@@ -1518,7 +1518,10 @@ class Matrix(BaseType):
                 nrows = int(np.max(compressed_rows)) + 1
             if ncols is None and rows.size == 0:
                 ncols = 0
-        return cls.from_coo(rows, col_indices, values, dtype, nrows=nrows, ncols=ncols, name=name)
+        # The format states the orientation, as SuiteSparse's import_hypercsr does
+        return cls.from_coo(
+            rows, col_indices, values, dtype, nrows=nrows, ncols=ncols, order="rowwise", name=name
+        )
 
     @classmethod
     def from_dcsc(
@@ -1608,7 +1611,17 @@ class Matrix(BaseType):
                 ncols = int(np.max(compressed_cols)) + 1
             if nrows is None and cols.size == 0:
                 nrows = 0
-        return cls.from_coo(row_indices, cols, values, dtype, nrows=nrows, ncols=ncols, name=name)
+        # The format states the orientation, as SuiteSparse's import_hypercsc does
+        return cls.from_coo(
+            row_indices,
+            cols,
+            values,
+            dtype,
+            nrows=nrows,
+            ncols=ncols,
+            order="columnwise",
+            name=name,
+        )
 
     @classmethod
     def from_scalar(cls, value, nrows, ncols, dtype=None, *, order=None, name=None, **opts):
@@ -3955,11 +3968,10 @@ class MatrixExpression(BaseExpression):
         """The orientation of a new Matrix computed from this expression."""
         if order is not None:
             return parse_order(order)
-        # A custom recipe keeps its function and that function's arguments last
-        args = self.args if self.cfunc_name is not None else self.args[:-2]
+        # A custom recipe's function and arguments tuple, last in args, are not matrices
         return resolve_orientation(
             None,
-            [x for x in args if isinstance(x, _MATRIX_TYPES)],
+            [x for x in self.args if isinstance(x, _MATRIX_TYPES)],
             shape=(self._nrows, self._ncols),
         )
 

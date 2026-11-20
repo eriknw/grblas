@@ -15,7 +15,8 @@ Every path that creates a Matrix calls ``resolve_orientation``, which returns, i
    row or one column do not vote (a Vector cast to a Matrix is n-by-1);
 4. ``config["matrix_orientation"]``. None (the default) leaves the orientation the C
    library gives, which for SuiteSparse:GraphBLAS is its global format,
-   ``gb.ss.config["format"]`` (rowwise unless changed).
+   ``gb.ss.config["format"]`` (rowwise unless changed). With propagation on, that global
+   decides only for a new Matrix that no input votes for, where it used to decide for all.
 
 Internal temporaries, which the user never sees, use ``like`` instead: the layout of their
 input, whatever the config, so that making them needs no transpose.
@@ -32,12 +33,14 @@ from .base import _is_recording, call
 from .utils import get_order
 
 # How ``A.T`` votes:
+# - "data": as A is stored (SuiteSparse's MATLAB interface, Julia). A columnwise program
+#   is then the mirror image of a rowwise one, and rowwise code gets what it got before
+#   orientation was propagated; ``A.T.new()`` costs a transpose of the data, as before.
 # - "effective": the opposite of A's orientation, which is how ``A.T`` is laid out and
 #   what ``A.T.orientation`` reports, as in numpy and scipy. ``A.T.new()`` is then a copy
-#   with no transpose, and an operation on ``A.T`` writes in the order it reads.
-# - "data": as A is stored (SuiteSparse's MATLAB interface, Julia), so a columnwise
-#   program stays columnwise through ``A.T``, at the cost of a transpose of the data.
-TRANSPOSED_VOTE = "effective"
+#   with no transpose, but its orientation changes for rowwise code.
+# - "abstain": ``A.T`` does not vote, as before orientation was propagated.
+TRANSPOSED_VOTE = "data"
 
 # What a new Matrix gets when its Matrix inputs disagree:
 # - "default": the default, step 4 above.
@@ -121,6 +124,8 @@ def default_orientation():
     val = config.config.get("matrix_orientation")
     if val is None or val in _ORIENTATIONS:
         return val
+    if isinstance(val, str) and val.lower() in {"null", "none", ""}:
+        return None  # as YAML spells None, or an environment variable can
     try:
         return get_order(val)
     except (AttributeError, ValueError):
@@ -130,6 +135,28 @@ def default_orientation():
             'Must be "rowwise", "columnwise" (or an alias such as "row", "col", "C", "F"), '
             "or None"
         ) from None
+
+
+def propagates():
+    """Return ``config["propagate_orientation"]`` as a bool.
+
+    An environment variable arrives as a string unless it is a Python literal, so accept
+    the usual spellings of true and false and reject the rest.
+    """
+    val = config.config.get("propagate_orientation")
+    if val is True or val is False:
+        return val
+    if val in (0, 1):
+        return bool(val)
+    if isinstance(val, str):
+        if val.lower() in {"true", "yes", "on", "1"}:
+            return True
+        if val.lower() in {"false", "no", "off", "0", "null", "none"}:
+            return False
+    raise ValueError(
+        "Bad value for graphblas.config['propagate_orientation'] (or the "
+        f"GRAPHBLAS_PROPAGATE_ORIENTATION environment variable): {val!r}. Must be True or False"
+    )
 
 
 def parse_order(order):
@@ -154,7 +181,9 @@ def _vote(matrix, rule):
     val = ffi.new("int32_t*")
     if status := _matrix_get(matrix.gb_obj[0], val, _HINT):
         check_status(status, matrix)  # pragma: no cover (safety)
-    if matrix._is_transposed and rule == "effective":
+    if matrix._is_transposed and rule != "data":
+        if rule == "abstain":
+            return None
         return "rowwise" if val[0] == _COLMAJOR else "columnwise"
     return "columnwise" if val[0] == _COLMAJOR else "rowwise"
 
@@ -170,7 +199,7 @@ def resolve_orientation(order=None, inputs=(), shape=None):
         return parse_order(order)
     if shape is not None and (shape[0] == 1 or shape[1] == 1):
         return None
-    if inputs and config.config.get("propagate_orientation"):
+    if inputs and propagates():
         rule = TRANSPOSED_VOTE
         first = agreed = None
         for x in inputs:
@@ -228,4 +257,4 @@ def keeps_input_orientation(order):
     asking A. The C calls that copy (``GrB_Matrix_dup``) keep it already, so the caller
     can skip the get and set.
     """
-    return order is None and bool(config.config.get("propagate_orientation"))
+    return order is None and propagates()

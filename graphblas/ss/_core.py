@@ -22,7 +22,7 @@ _graphblas_ss.__name__ = "graphblas.ss"
 _graphblas_ss = _graphblas_ss()
 
 
-def diag(x, k=0, dtype=None, *, name=None, **opts):
+def diag(x, k=0, dtype=None, *, order=None, name=None, **opts):
     """GxB_Matrix_diag, GxB_Vector_diag.
 
     Extract a diagonal Vector from a Matrix, or construct a diagonal Matrix
@@ -37,6 +37,9 @@ def diag(x, k=0, dtype=None, *, name=None, **opts):
     k : int, default 0
         Diagonal in question.  Use ``k>0`` for diagonals above the main diagonal,
         and ``k<0`` for diagonals below the main diagonal.
+    order : {"rowwise", "columnwise"}, optional
+        Storage orientation of a new Matrix (see ``Matrix.orientation``).
+        Only for a Vector ``x``.
 
     See Also
     --------
@@ -58,9 +61,11 @@ def diag(x, k=0, dtype=None, *, name=None, **opts):
             # Ignore opts for now
             desc = descriptor_lookup(**opts)  # noqa: F841 (keep desc in scope for context)
         size = x._size + abs(k.value)
-        rv = Matrix(dtype, nrows=size, ncols=size, name=name)
+        rv = Matrix(dtype, nrows=size, ncols=size, order=order, name=name)
         rv.ss.build_diag(x, k)
     else:
+        if order is not None:
+            raise TypeError("order= may only be given when making a Matrix from a Vector")
         if k.value < 0:
             size = max(0, min(x._nrows + k.value, x._ncols))
         else:

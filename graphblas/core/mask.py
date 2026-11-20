@@ -71,17 +71,14 @@ class Mask:
             dtype = BOOL
         if self.parent.ndim == 2:
             # Imported here: this module loads before orientation's dependencies
-            from .orientation import parse_order, resolve_orientation, set_orientation
+            from .orientation import resolve_orientation
 
-            order = parse_order(order)
+            # The mask's Matrix votes; ``mask=``, like any mask, does not
+            order = resolve_orientation(order, [self.parent], shape=self.parent.shape)
         elif order is not None:
             raise TypeError("order= may only be given for a Matrix mask")
         if mask is None:
-            if self.parent.ndim == 2:
-                shape = self.parent.shape
-                kwargs = {"order": resolve_orientation(order, [self.parent], shape=shape)}
-            else:
-                kwargs = {}
+            kwargs = {} if order is None else {"order": order}
             val = type(self.parent)(dtype, *self.parent.shape, name=name, **kwargs)
             if complement:
                 val(~self, **opts) << True
@@ -92,11 +89,7 @@ class Mask:
         mask = _check_mask(mask)
         d = _COMPLEMENT_MASKS if complement else _COMBINE_MASKS
         func = d[type(self), type(mask)]
-        val = func(self, mask, dtype, name, opts)
-        if order is not None and val.orientation != order:
-            # The recipes give the orientation the masks' matrices vote for
-            set_orientation(val, order)
-        return val
+        return func(self, mask, dtype, name, opts, order)
 
     def __and__(self, other, **opts):
         """Return the intersection of two masks as a new mask.
@@ -115,7 +108,13 @@ class Mask:
         complement = self.complement or other.complement
         d = _COMPLEMENT_MASKS if complement else _COMBINE_MASKS
         func = d[type(self), type(other)]
-        val = func(self, other, bool, None, opts)
+        if self.parent.ndim == 2:
+            from .orientation import like
+
+            order = like(self.parent)
+        else:
+            order = None
+        val = func(self, other, bool, None, opts, order)
         if complement:
             return ComplementedStructuralMask(val)
         return StructuralMask(val)
@@ -246,63 +245,63 @@ def _check_mask(mask, output=None, strict_kind=False):
 #    V: value
 #    CS: complemented structural
 #    CV: complemented value
-def _combine_S_S(m1, m2, dtype, name, opts):
+def _combine_S_S(m1, m2, dtype, name, opts, order):
     """S-S."""
-    return pair(m1.parent & m2.parent).new(dtype, name=name, **opts)
+    return pair(m1.parent & m2.parent).new(dtype, name=name, order=order, **opts)
 
 
-def _combine_S_A(m1, m2, dtype, name, opts):
+def _combine_S_A(m1, m2, dtype, name, opts, order):
     """S-S, S-V, S-CS, S-CV."""
-    return one(m1.parent).new(dtype, mask=m2, name=name, **opts)
+    return one(m1.parent).new(dtype, mask=m2, name=name, order=order, **opts)
 
 
-def _combine_A_S(m1, m2, dtype, name, opts):
+def _combine_A_S(m1, m2, dtype, name, opts, order):
     """S-S, V-S, CS-S, CV-S."""
-    return one(m2.parent).new(dtype, mask=m1, name=name, **opts)
+    return one(m2.parent).new(dtype, mask=m1, name=name, order=order, **opts)
 
 
-def _combine_V_A(m1, m2, dtype, name, opts):
+def _combine_V_A(m1, m2, dtype, name, opts, order):
     """V-S, V-V, V-CS, V-CV."""
     if isinstance(m2, ValueMask) and m1.parent._nvals > m2.parent._nvals:
         m1, m2 = m2, m1
-    val = valuene(m1.parent).new(dtype, mask=m2, name=name, **opts)
+    val = valuene(m1.parent).new(dtype, mask=m2, name=name, order=order, **opts)
     if dtype != BOOL or backend != "suitesparse" or not val.ss.is_iso:
         val(val.S, **opts) << True
     return val
 
 
-def _combine_A_V(m1, m2, dtype, name, opts):
+def _combine_A_V(m1, m2, dtype, name, opts, order):
     """S-V, V-V, CS-V, CV-V."""
-    val = valuene(m2.parent).new(dtype, mask=m1, name=name, **opts)
+    val = valuene(m2.parent).new(dtype, mask=m1, name=name, order=order, **opts)
     if dtype != BOOL or backend != "suitesparse" or not val.ss.is_iso:
         val(val.S, **opts) << True
     return val
 
 
-def _combine_CS_CS(m1, m2, dtype, name, opts):
+def _combine_CS_CS(m1, m2, dtype, name, opts, order):
     """CS-CS."""
-    val = pair(m1.parent | m2.parent).new(dtype, name=name, **opts)
+    val = pair(m1.parent | m2.parent).new(dtype, name=name, order=order, **opts)
     val(~val.S, replace=True, **opts) << True
     return val
 
 
-def _combine_CS_CV(m1, m2, dtype, name, opts):
+def _combine_CS_CV(m1, m2, dtype, name, opts, order):
     """CS-CV."""
-    val = pair(one(m1.parent).new(**opts) | m2.parent).new(dtype, name=name, **opts)
+    val = pair(one(m1.parent).new(**opts) | m2.parent).new(dtype, name=name, order=order, **opts)
     val(~val.V, replace=True, **opts) << True
     return val
 
 
-def _combine_CV_CS(m1, m2, dtype, name, opts):
+def _combine_CV_CS(m1, m2, dtype, name, opts, order):
     """CV-CS."""
-    val = pair(m1.parent | one(m2.parent).new(**opts)).new(dtype, name=name, **opts)
+    val = pair(m1.parent | one(m2.parent).new(**opts)).new(dtype, name=name, order=order, **opts)
     val(~val.V, replace=True, **opts) << True
     return val
 
 
-def _combine_CV_CV(m1, m2, dtype, name, opts):
+def _combine_CV_CV(m1, m2, dtype, name, opts, order):
     """CV-CV."""
-    val = lor(m1.parent | m2.parent).new(dtype, name=name, **opts)
+    val = lor(m1.parent | m2.parent).new(dtype, name=name, order=order, **opts)
     val(~val.V, replace=True, **opts) << True
     return val
 
@@ -338,86 +337,86 @@ _COMBINE_MASKS = {
 
 
 # Recipes to return the *complement* of combining two masks
-def _complement_S_S(m1, m2, dtype, name, opts):
+def _complement_S_S(m1, m2, dtype, name, opts, order):
     """S-S."""
-    val = pair(m1.parent & m2.parent).new(dtype, name=name, **opts)
+    val = pair(m1.parent & m2.parent).new(dtype, name=name, order=order, **opts)
     val(~val.S, replace=True, **opts) << True
     return val
 
 
-def _complement_S_A(m1, m2, dtype, name, opts):
+def _complement_S_A(m1, m2, dtype, name, opts, order):
     """S-S, S-V, S-CS, S-CV."""
-    val = one(m1.parent).new(dtype, mask=m2, name=name, **opts)
+    val = one(m1.parent).new(dtype, mask=m2, name=name, order=order, **opts)
     val(~val.S, replace=True, **opts) << True
     return val
 
 
-def _complement_A_S(m1, m2, dtype, name, opts):
+def _complement_A_S(m1, m2, dtype, name, opts, order):
     """S-S, V-S, CS-S, CV-S."""
-    val = one(m2.parent).new(dtype, mask=m1, name=name, **opts)
+    val = one(m2.parent).new(dtype, mask=m1, name=name, order=order, **opts)
     val(~val.S, replace=True, **opts) << True
     return val
 
 
-def _complement_V_V(m1, m2, dtype, name, opts):
+def _complement_V_V(m1, m2, dtype, name, opts, order):
     """V-V."""
-    val = land(m1.parent & m2.parent).new(dtype, name=name, **opts)
+    val = land(m1.parent & m2.parent).new(dtype, name=name, order=order, **opts)
     val(~val.V, replace=True, **opts) << True
     return val
 
 
-def _complement_CS_CS(m1, m2, dtype, name, opts):
+def _complement_CS_CS(m1, m2, dtype, name, opts, order):
     """CS-CS."""
     return pair(one(m1.parent).new(**opts) | one(m2.parent).new(**opts)).new(
-        dtype, name=name, **opts
+        dtype, name=name, order=order, **opts
     )
 
 
-def _complement_CS_A(m1, m2, dtype, name, opts):
+def _complement_CS_A(m1, m2, dtype, name, opts, order):
     """CS-S, CS-V, CS-CS, CS-CV."""
-    val = one(m1.parent).new(dtype, name=name, **opts)
+    val = one(m1.parent).new(dtype, name=name, order=order, **opts)
     val(~m2, **opts) << True
     return val
 
 
-def _complement_A_CS(m1, m2, dtype, name, opts):
+def _complement_A_CS(m1, m2, dtype, name, opts, order):
     """S-CS, V-CS, CS-CS, CV-CS."""
-    val = one(m2.parent).new(dtype, name=name, **opts)
+    val = one(m2.parent).new(dtype, name=name, order=order, **opts)
     val(~m1, **opts) << True
     return val
 
 
-def _complement_CS_CV(m1, m2, dtype, name, opts):
+def _complement_CS_CV(m1, m2, dtype, name, opts, order):
     """CS-CV."""
-    val = pair(one(m1.parent).new(**opts) | m2.parent).new(dtype, name=name, **opts)
+    val = pair(one(m1.parent).new(**opts) | m2.parent).new(dtype, name=name, order=order, **opts)
     val(val.V, replace=True, **opts) << True
     return val
 
 
-def _complement_CV_CS(m1, m2, dtype, name, opts):
+def _complement_CV_CS(m1, m2, dtype, name, opts, order):
     """CV-CS."""
-    val = pair(m1.parent | one(m2.parent).new(**opts)).new(dtype, name=name, **opts)
+    val = pair(m1.parent | one(m2.parent).new(**opts)).new(dtype, name=name, order=order, **opts)
     val(val.V, replace=True, **opts) << True
     return val
 
 
-def _complement_CV_CV(m1, m2, dtype, name, opts):
+def _complement_CV_CV(m1, m2, dtype, name, opts, order):
     """CV-CV."""
-    val = lor(m1.parent | m2.parent).new(dtype, name=name, **opts)
+    val = lor(m1.parent | m2.parent).new(dtype, name=name, order=order, **opts)
     val(val.V, replace=True, **opts) << True
     return val
 
 
-def _complement_CV_A(m1, m2, dtype, name, opts):
+def _complement_CV_A(m1, m2, dtype, name, opts, order):
     """CV-S, CV-V, CV-CS, CV-CV."""
-    val = one(m1.parent).new(dtype, mask=~m1, name=name, **opts)
+    val = one(m1.parent).new(dtype, mask=~m1, name=name, order=order, **opts)
     val(~m2, **opts) << True
     return val
 
 
-def _complement_A_CV(m1, m2, dtype, name, opts):
+def _complement_A_CV(m1, m2, dtype, name, opts, order):
     """S-CV, V-CV, CS-CV, CV-CV."""
-    val = one(m2.parent).new(dtype, mask=~m2, name=name, **opts)
+    val = one(m2.parent).new(dtype, mask=~m2, name=name, order=order, **opts)
     val(~m1, **opts) << True
     return val
 

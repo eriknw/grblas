@@ -7,6 +7,7 @@ import pytest
 
 import graphblas as gb
 from graphblas import backend, binary, monoid, select, semiring, unary
+from graphblas.core import ffi, lib
 from graphblas.core import orientation as orient
 
 from .conftest import autocompute
@@ -20,9 +21,19 @@ COL = "columnwise"
 
 @pytest.fixture(autouse=True)
 def _default_config():
-    """Run each test with the default policy, whatever options the test session uses."""
-    with gb.config.set(matrix_orientation=None, propagate_orientation=True):
-        yield
+    """Run each test with the default policy and a rowwise C default, whatever the session uses.
+
+    The C default is SuiteSparse's global format, which a session may set by column.
+    """
+    hint = lib.GrB_STORAGE_ORIENTATION_HINT
+    prev = ffi.new("int32_t*")
+    assert lib.GrB_Global_get_INT32(lib.GrB_GLOBAL, prev, hint) == 0
+    assert lib.GrB_Global_set_INT32(lib.GrB_GLOBAL, lib.GrB_ROWMAJOR, hint) == 0
+    try:
+        with gb.config.set(matrix_orientation=None, propagate_orientation=True):
+            yield
+    finally:
+        assert lib.GrB_Global_set_INT32(lib.GrB_GLOBAL, prev[0], hint) == 0
 
 
 def make(order, nrows=3, ncols=4, dtype=int):
@@ -106,10 +117,10 @@ def test_transposed_orientation(R, C):
     assert R.T.T.orientation == ROW
     with pytest.raises(AttributeError):
         R.T.orientation = ROW
-    # By default ("effective"), A.T.new() is laid out as A.T is: a copy, no transpose
-    assert R.T.new().orientation == COL
-    assert C.T.new().orientation == ROW
-    assert (C.T + C.T).new().orientation == ROW
+    # By default ("data"), A.T votes as A is stored
+    assert R.T.new().orientation == ROW
+    assert C.T.new().orientation == COL
+    assert (C.T + C.T).new().orientation == COL
 
 
 @pytest.mark.skipif("not suitesparse")
@@ -141,6 +152,26 @@ def test_matrix_constructor():
         Matrix(int, 3, 4, order="diagonal")
 
 
+def test_config_values():
+    """Environment variables arrive as strings; their spellings of true, false and null work."""
+    for val, expected in [(True, True), (False, False), (0, False), (1, True)]:
+        with gb.config.set(propagate_orientation=val):
+            assert orient.propagates() is expected
+    for val in ["true", "True", "yes", "on", "1"]:
+        with gb.config.set(propagate_orientation=val):
+            assert orient.propagates() is True
+    for val in ["false", "FALSE", "no", "off", "0", "null", "None"]:
+        with gb.config.set(propagate_orientation=val):
+            assert orient.propagates() is False
+            assert (make(COL) + make(COL)).new().orientation == ROW
+    for val in ["maybe", 2, 0.5]:
+        with gb.config.set(propagate_orientation=val), pytest.raises(ValueError, match="propagate"):
+            (make(COL) + make(COL)).new()
+    for val in ["null", "None", "none", ""]:
+        with gb.config.set(matrix_orientation=val):
+            assert orient.default_orientation() is None
+
+
 def test_config_scope():
     """``with gb.config.set(matrix_orientation=...)`` changes the default only in the block."""
     with gb.config.set(matrix_orientation=COL):
@@ -168,6 +199,32 @@ def test_config_none_is_ss_format():
             assert Matrix.from_dense([[1, 2], [3, 4]]).orientation == ROW
     finally:
         gb.ss.config["format"] = prev
+
+
+def test_format_constructors():
+    """Constructors that take a compressed format store by it on both backends."""
+    for config in [{}, {"matrix_orientation": COL}, {"matrix_orientation": ROW}]:
+        with gb.config.set(**config):
+            assert Matrix.from_csr([0, 1, 2], [0, 1]).orientation == ROW
+            assert Matrix.from_csc([0, 1, 2], [0, 1]).orientation == COL
+            assert Matrix.from_dcsr([0, 2], [0, 1, 2], [0, 1]).orientation == ROW
+            assert Matrix.from_dcsc([0, 2], [0, 1, 2], [0, 1]).orientation == COL
+            dicts = {0: {1: 2}, 2: {0: 3}}
+            assert Matrix.from_dicts(dicts).orientation == ROW
+            assert Matrix.from_dicts(dicts, order=COL).orientation == COL
+            assert Matrix.from_dicts([{1: 2}, {0: 3}], order=COL).orientation == COL
+
+
+@pytest.mark.skipif("not suitesparse")
+def test_ss_diag():
+    """``gb.ss.diag(v, order=)`` gives that orientation; a Matrix input takes no order."""
+    v = Vector.from_coo([0, 1], [1, 2], size=3)
+    assert gb.ss.diag(v).orientation == ROW
+    assert gb.ss.diag(v, order=COL).orientation == COL
+    with gb.config.set(matrix_orientation=COL):
+        assert gb.ss.diag(v).orientation == COL
+    with pytest.raises(TypeError, match="from a Vector"):
+        gb.ss.diag(make(ROW), order=COL)
 
 
 @pytest.mark.parametrize("order", [ROW, COL])
@@ -299,14 +356,14 @@ def test_propagation_off(C):
         assert (C + C).new(order=COL).orientation == COL
 
 
-@pytest.mark.parametrize("rule", ["data", "effective"])
+@pytest.mark.parametrize("rule", ["data", "effective", "abstain"])
 @pytest.mark.parametrize("order", [ROW, COL])
 def test_transposed_inputs(rule, order, monkeypatch):
-    """``A.T`` votes A's orientation ("data") or the flipped one ("effective")."""
+    """``A.T`` votes A's orientation ("data"), the flipped one ("effective"), or none."""
     monkeypatch.setattr(orient, "TRANSPOSED_VOTE", rule)
     A = make(order)
     other = ROW if order == COL else COL
-    expected = order if rule == "data" else other
+    expected = {"data": order, "effective": other, "abstain": ROW}[rule]
     assert A.T.new().orientation == expected
     assert A.T.dup().orientation == expected
     assert A.T.dup(clear=True).orientation == expected
@@ -315,8 +372,9 @@ def test_transposed_inputs(rule, order, monkeypatch):
     assert A.T.dup(clear=True, order=other).orientation == other
     assert unary.ainv(A.T).new().orientation == expected
     assert A.T[:2, :2].new().orientation == expected
-    # A @ A.T: the two votes agree under "data" and disagree (default, rowwise) otherwise
-    assert (A @ A.T).new().orientation == (order if rule == "data" else ROW)
+    # A @ A.T: the votes agree under "data", disagree under "effective" (the default,
+    # rowwise), and only A votes under "abstain"
+    assert (A @ A.T).new().orientation == {"data": order, "effective": ROW, "abstain": order}[rule]
     assert A.T.new(order=other).isequal(A.T.new())
 
 
@@ -456,6 +514,14 @@ def test_mask_new(order):
             assert val.orientation == other
             assert val.isequal(mask.new(mask=mask2))
             assert mask.new(mask=mask2, complement=True, order=other).orientation == other
+    # mask= does not vote, whatever its kind: the result follows the mask being made new
+    E = make(other)
+    for mask in [A.S, A.V, ~A.S, ~A.V]:
+        for mask2 in [E.S, E.V, ~E.S, ~E.V]:
+            assert mask.new(mask=mask2).orientation == order, (mask, mask2)
+            assert mask.new(mask=mask2, complement=True).orientation == order
+        # mask1 & mask2 is laid out as mask1's Matrix
+        assert (mask & E.S).parent.orientation == order
     v = Vector.from_coo([0], [1], size=3)
     assert v.S.new().size == 3
     with pytest.raises(TypeError, match="Matrix mask"):
