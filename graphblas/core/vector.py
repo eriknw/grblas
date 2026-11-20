@@ -728,7 +728,7 @@ class Vector(BaseType):
         n = self._size + abs(k.value)
         rv = Matrix._from_obj(ffi_new("GrB_Matrix*"), self.dtype, n, n, name=name)
         call("GrB_Matrix_diag", [_Pointer(rv), self, k])
-        if (orientation := resolve_orientation(order)) is not None:
+        if (orientation := resolve_orientation(order, shape=(n, n))) is not None:
             set_new_orientation(rv, orientation)
         return rv
 

@@ -7,13 +7,18 @@ order of ``to_coo(sort=True)``.
 Every path that creates a Matrix calls ``resolve_orientation``, which returns, in order:
 
 1. the orientation the caller asked for with ``order=``;
-2. if ``config["propagate_orientation"]`` is true, the orientation of the operation's
-   Matrix inputs, when they all agree. Vectors, Scalars and masks do not vote, nor does
-   a Matrix with fewer than two rows or columns: SuiteSparse:GraphBLAS stores one by
-   its shape (n-by-1 by column), and a Vector cast to a Matrix is one.
-3. ``config["matrix_orientation"]``. None (the default) leaves the orientation the C
+2. if the new Matrix has one row or one column, None: SuiteSparse:GraphBLAS stores an
+   n-by-1 Matrix (including 1-by-1) by column and a 1-by-n Matrix by row, whatever its
+   global format, and SuiteSparse's MATLAB interface keeps that rule too;
+3. if ``config["propagate_orientation"]`` is true, the orientation of the operation's
+   Matrix inputs, when they all agree. Vectors, Scalars, masks and Matrix inputs with one
+   row or one column do not vote (a Vector cast to a Matrix is n-by-1);
+4. ``config["matrix_orientation"]``. None (the default) leaves the orientation the C
    library gives, which for SuiteSparse:GraphBLAS is its global format,
    ``gb.ss.config["format"]`` (rowwise unless changed).
+
+Internal temporaries, which the user never sees, use ``like`` instead: the layout of their
+input, whatever the config, so that making them needs no transpose.
 
 Updating an existing Matrix (``C << expr``, ``C(mask) << expr``) never changes its
 orientation; only ``C.orientation = ...`` does.
@@ -27,15 +32,17 @@ from .base import _is_recording, call
 from .utils import get_order
 
 # How ``A.T`` votes:
-# - "data": as A is stored, so ``A.T.new()`` of a columnwise A is columnwise. A program
-#   that keeps all its matrices columnwise stays columnwise through transposes.
-# - "effective": the flipped orientation, which is how ``A.T`` is laid out and what
-#   ``A.T.orientation`` reports. ``A.T.new()`` is then a copy with no transpose.
-TRANSPOSED_VOTE = "data"
+# - "effective": the opposite of A's orientation, which is how ``A.T`` is laid out and
+#   what ``A.T.orientation`` reports, as in numpy and scipy. ``A.T.new()`` is then a copy
+#   with no transpose, and an operation on ``A.T`` writes in the order it reads.
+# - "data": as A is stored (SuiteSparse's MATLAB interface, Julia), so a columnwise
+#   program stays columnwise through ``A.T``, at the cost of a transpose of the data.
+TRANSPOSED_VOTE = "effective"
 
 # What a new Matrix gets when its Matrix inputs disagree:
-# - "default": the default, step 3 above.
-# - "first": the vote of the first Matrix input.
+# - "default": the default, step 4 above.
+# - "first": the vote of the first Matrix input (SuiteSparse's MATLAB interface, scipy).
+#   It reads one orientation instead of all of them.
 MIXED_VOTE = "default"
 
 _ORIENTATIONS = ("rowwise", "columnwise")  # indexed by GrB_ROWMAJOR (0) and GrB_COLMAJOR (1)
@@ -66,6 +73,13 @@ def get_orientation(matrix):
 
 def set_orientation(matrix, orientation):
     """Store a Matrix by ``orientation`` ("rowwise" or "columnwise"), converting its data."""
+    if matrix._parent is not None:
+        # A Vector or Scalar cast to a Matrix shares its handle, and SuiteSparse returns
+        # GrB_SUCCESS for a rowwise set that leaves the Vector with size 1
+        raise TypeError(
+            f"Cannot set the orientation of {matrix.name}, a Matrix view of a "
+            f"{type(matrix._parent).__name__}"
+        )
     if _is_recording():
         _record_set(matrix, orientation)
         return
@@ -129,33 +143,42 @@ def parse_order(order):
     return get_order(order)
 
 
-def _vote(matrix):
-    """Return the vote of a Matrix or TransposedMatrix, or None if it does not vote."""
-    if matrix._nrows < 2 or matrix._ncols < 2:
+def _vote(matrix, rule):
+    """Return how a Matrix or TransposedMatrix votes, or None if it does not vote.
+
+    ``rule`` is how a TransposedMatrix votes, "effective" or "data".
+    """
+    if matrix._nrows == 1 or matrix._ncols == 1:
         return None
     # get_orientation, inlined: this runs for each input of each new Matrix
     val = ffi.new("int32_t*")
     if status := _matrix_get(matrix.gb_obj[0], val, _HINT):
         check_status(status, matrix)  # pragma: no cover (safety)
-    if matrix._is_transposed and TRANSPOSED_VOTE == "effective":
+    if matrix._is_transposed and rule == "effective":
         return "rowwise" if val[0] == _COLMAJOR else "columnwise"
     return "columnwise" if val[0] == _COLMAJOR else "rowwise"
 
 
-def resolve_orientation(order=None, inputs=()):
+def resolve_orientation(order=None, inputs=(), shape=None):
     """Return the orientation of a new Matrix, or None to keep what the C library gives.
 
     ``order`` is the caller's ``order=`` argument. ``inputs`` are the operation's Matrix
     and TransposedMatrix inputs; the caller leaves out Vectors, Scalars and masks.
+    ``shape`` is the new Matrix's ``(nrows, ncols)``, when the caller knows it.
     """
     if order is not None:
         return parse_order(order)
+    if shape is not None and (shape[0] == 1 or shape[1] == 1):
+        return None
     if inputs and config.config.get("propagate_orientation"):
+        rule = TRANSPOSED_VOTE
         first = agreed = None
         for x in inputs:
-            vote = _vote(x)
+            vote = _vote(x, rule)
             if vote is None:
                 continue
+            if MIXED_VOTE == "first":
+                return vote
             if first is None:
                 first = agreed = vote
             elif vote != agreed:
@@ -163,9 +186,39 @@ def resolve_orientation(order=None, inputs=()):
                 break
         if agreed is not None:
             return agreed
-        if first is not None and MIXED_VOTE == "first":
-            return first
     return default_orientation()
+
+
+def new_matrix_orientation(nrows, ncols):
+    """Return the orientation ``GrB_Matrix_new`` gives a new nrows-by-ncols Matrix.
+
+    For constructors that build their Matrix another way, such as ``from_dense``, so that
+    they agree with ``Matrix(...)`` when ``resolve_orientation`` returns None.
+    """
+    if ncols == 1:
+        return "columnwise"
+    if nrows == 1:
+        return "rowwise"
+    val = ffi.new("int32_t*")
+    if status := lib.GrB_Global_get_INT32(lib.GrB_GLOBAL, val, _HINT):  # pragma: no cover
+        raise RuntimeError(f"GrB_Global_get_INT32 failed with status {status}")
+    return "columnwise" if val[0] == _COLMAJOR else "rowwise"
+
+
+def like(*inputs):
+    """Return the orientation for an internal temporary computed from ``inputs``.
+
+    It is the layout of the first input that would vote, with ``A.T`` laid out opposite to
+    A, or None if no input votes. It ignores the config: nobody sees a temporary, so only
+    speed counts, and a result laid out like its input is made without a transpose.
+    Inputs that are not Matrix or TransposedMatrix objects are skipped.
+    """
+    for x in inputs:
+        if getattr(x, "ndim", None) == 2 and hasattr(x, "_is_transposed"):
+            vote = _vote(x, "effective")
+            if vote is not None:
+                return vote
+    return None
 
 
 def keeps_input_orientation(order):

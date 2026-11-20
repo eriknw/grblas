@@ -2529,7 +2529,7 @@ def test_udt_long_name_gets_a_c_name_that_fits():
         vals = np.array([(1.0, 2), (3.0, 4)], dtype=record)
         A = gb.Matrix.from_coo([0, 1], [1, 0], vals, dtype=udt)
         with _jit_mode("on"):
-            B = A.T.new()
+            B = A.T.new(order=A.orientation)  # stored like A, so a transpose kernel runs
             C = A.ewise_mult(A, binary.plus).new()
         assert B.to_coo()[2].tolist() == [(3.0, 4), (1.0, 2)], length
         assert C.to_coo()[2].tolist() == [(2.0, 4), (6.0, 8)], length

@@ -317,7 +317,7 @@ class TypedAggregator:
             # Matrix -> Vector
             A = expr.args[0]
             if agg._applybegin is not None:
-                A = agg._applybegin(A).new(**opts)
+                A = agg._applybegin(A).new(order=like(A), **opts)
             orig_updater = updater
             if agg._finalize is not None:
                 step1 = expr.construct_output(semiring.return_type)
@@ -374,7 +374,7 @@ class TypedAggregator:
             # Matrix -> Scalar
             A = expr.args[0]
             if agg._applybegin is not None:
-                A = agg._applybegin(A).new(**opts)
+                A = agg._applybegin(A).new(order=like(A), **opts)
             semiring2 = agg._semiring2[semiring.return_type]
             if agg._from_nvals is not None or not A._nvals:
                 # With no entries, skip the product, as for a Vector above
@@ -692,8 +692,8 @@ def _end_index(expr, A, opts, *, last, rowwise):
         return sr(A @ init) if rowwise else sr(init @ A)
     mon = monoid.max if last else monoid.min
     if rowwise:
-        return A.apply(indexunary.colindex[INT64]).new(**opts).reduce_rowwise(mon)
-    return A.apply(indexunary.rowindex[INT64]).new(**opts).reduce_columnwise(mon)
+        return A.apply(indexunary.colindex[INT64]).new(order=like(A), **opts).reduce_rowwise(mon)
+    return A.apply(indexunary.rowindex[INT64]).new(order=like(A), **opts).reduce_columnwise(mon)
 
 
 def _end_index_vector(expr, v, opts, *, last):
@@ -705,6 +705,13 @@ def _end_index_vector(expr, v, opts, *, last):
         return sr(v @ init).new(**opts)
     mon = monoid.max if last else monoid.min
     return v.apply(indexunary.rowindex[INT64]).new(**opts).reduce(mon).new(**opts)._as_vector()
+
+
+def like(*inputs):
+    """``orientation.like``, imported on use: this module loads before orientation can."""
+    from ..orientation import like
+
+    return like(*inputs)
 
 
 def _scaling_diag(expr, x, opts):
@@ -741,10 +748,14 @@ def _argminmax(agg, updater, expr, opts, *, in_composite, monoid):
         # True where an entry equals the min (or max) of its row or column
         if rowwise:
             step1 = A.reduce_rowwise(monoid).new(**opts)
-            masked = semiring.any_eq(_scaling_diag(expr, step1, opts) @ A).new(**opts)
+            masked = semiring.any_eq(_scaling_diag(expr, step1, opts) @ A).new(
+                order=like(A), **opts
+            )
         else:
             step1 = A.reduce_columnwise(monoid).new(**opts)
-            masked = semiring.any_eq(A @ _scaling_diag(expr, step1, opts)).new(**opts)
+            masked = semiring.any_eq(A @ _scaling_diag(expr, step1, opts)).new(
+                order=like(A), **opts
+            )
         masked(mask=masked.V, replace=True, **opts) << masked  # Could use select
         updater << _end_index(expr, masked, opts, last=False, rowwise=rowwise)
         if in_composite:
@@ -776,8 +787,8 @@ def _first_last(agg, updater, expr, opts, *, in_composite, last):
         else:
             rows, cols = positions, indices
         Matrix_ = type(expr._new_matrix(bool))
-        P = Matrix_.from_coo(rows, cols, True, nrows=A._nrows, ncols=A._ncols)
-        step2 = binary.first(A & P).new(**opts)
+        P = Matrix_.from_coo(rows, cols, True, nrows=A._nrows, ncols=A._ncols, order=like(A))
+        step2 = binary.first(A & P).new(order=like(A), **opts)
         if rowwise:
             updater << step2.reduce_rowwise(monoid.any)
         else:

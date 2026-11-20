@@ -4028,7 +4028,7 @@ class ss:
         # GxB_Matrix_reshapeDup keeps the orientation of the parent. ``order`` here is the
         # order to read and fill elements in, not the orientation of the new Matrix.
         if not keeps_input_orientation(None):
-            orientation = resolve_orientation(None, [parent])
+            orientation = resolve_orientation(None, [parent], shape=(nrows, ncols))
             if orientation is not None and orientation != get_orientation(rv):
                 set_orientation(rv, orientation)
         return rv

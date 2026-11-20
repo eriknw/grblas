@@ -106,6 +106,10 @@ def test_transposed_orientation(R, C):
     assert R.T.T.orientation == ROW
     with pytest.raises(AttributeError):
         R.T.orientation = ROW
+    # By default ("effective"), A.T.new() is laid out as A.T is: a copy, no transpose
+    assert R.T.new().orientation == COL
+    assert C.T.new().orientation == ROW
+    assert (C.T + C.T).new().orientation == ROW
 
 
 @pytest.mark.skipif("not suitesparse")
@@ -155,8 +159,13 @@ def test_config_none_is_ss_format():
     try:
         gb.ss.config["format"] = "by_col"
         assert Matrix(int, 3, 4).orientation == COL
+        # Constructors that import agree with Matrix(...)
+        assert Matrix.from_dense([[1, 2], [3, 4]]).orientation == COL
+        assert Matrix.from_scalar(1, 2, 3).orientation == COL
+        assert Matrix.from_scalar(1, 1, 3).orientation == ROW
         with gb.config.set(matrix_orientation=ROW):
             assert Matrix(int, 3, 4).orientation == ROW
+            assert Matrix.from_dense([[1, 2], [3, 4]]).orientation == ROW
     finally:
         gb.ss.config["format"] = prev
 
@@ -208,8 +217,8 @@ def test_dup(order):
         assert A.dup(float).orientation == ROW
 
 
-def _expressions(A, B):
-    """Expressions with two same-shaped Matrix inputs (B may be transposed)."""
+def _expressions(A, B, K):
+    """Expressions with Matrix inputs A and B (3x4) and K (4x3), none transposed."""
     return {
         "ewise_add": A.ewise_add(B),
         "ewise_mult": A.ewise_mult(B, binary.times),
@@ -218,8 +227,8 @@ def _expressions(A, B):
         "infix &": A.dup(bool) & B.dup(bool),
         "monoid(|)": monoid.plus(A | B),
         "infix +": A + B,
-        "mxm": A.mxm(B.T),
-        "infix @": A @ B.T,
+        "mxm": A.mxm(K),
+        "infix @": A @ K,
         "kronecker": A.kronecker(B),
     }
 
@@ -230,7 +239,7 @@ def test_expressions_propagate(order):
     A = make(order)
     B = make(order)
     other = ROW if order == COL else COL
-    exprs = _expressions(A, B)
+    exprs = _expressions(A, B, make(order, nrows=4, ncols=3))
     exprs.update(
         {
             "apply": unary.ainv(A),
@@ -256,7 +265,7 @@ def test_expressions_propagate(order):
 
 def test_mixed_inputs(R, C, monkeypatch):
     """Inputs that disagree give the default; ``MIXED_VOTE = "first"`` gives the first."""
-    for key, expr in _expressions(R, C).items():
+    for key, expr in _expressions(R, C, make(COL, nrows=4, ncols=3)).items():
         assert expr.new().orientation == ROW, key
         with gb.config.set(matrix_orientation=COL):
             assert expr.new().orientation == COL, key
@@ -265,6 +274,17 @@ def test_mixed_inputs(R, C, monkeypatch):
     assert (C + R).new().orientation == COL
     with gb.config.set(matrix_orientation=ROW):
         assert (C + R).new().orientation == COL
+    # "first" reads one orientation; "default" must read both
+    calls = []
+    get = orient._matrix_get
+    monkeypatch.setattr(orient, "_matrix_get", lambda *args: calls.append(1) or get(*args))
+    expr = C + R
+    expr.new()
+    assert len(calls) == 1
+    monkeypatch.setattr(orient, "MIXED_VOTE", "default")
+    calls.clear()
+    expr.new()
+    assert len(calls) == 2
 
 
 def test_propagation_off(C):
@@ -298,6 +318,82 @@ def test_transposed_inputs(rule, order, monkeypatch):
     # A @ A.T: the two votes agree under "data" and disagree (default, rowwise) otherwise
     assert (A @ A.T).new().orientation == (order if rule == "data" else ROW)
     assert A.T.new(order=other).isequal(A.T.new())
+
+
+@pytest.mark.parametrize("default", [None, ROW, COL])
+def test_vector_shapes(default):
+    """A Matrix with one row or column keeps SuiteSparse's choice unless ``order=`` is given.
+
+    SuiteSparse stores n-by-1 (including 1-by-1) by column and 1-by-n by row whatever its
+    global format, as SuiteSparse's MATLAB interface does.
+    """
+    with gb.config.set(matrix_orientation=default):
+        assert Matrix(int, 5, 1).orientation == COL
+        assert Matrix(int, 1, 1).orientation == COL
+        assert Matrix(int, 1, 5).orientation == ROW
+        assert Matrix(int, 5, 1, order=ROW).orientation == ROW
+        assert Matrix(int, 1, 5, order=COL).orientation == COL
+        assert Matrix.from_scalar(1, 1, 5).orientation == ROW
+        assert Matrix.from_scalar(1, 5, 1).orientation == COL
+        assert Matrix.from_dense([[1, 2, 3]]).orientation == ROW
+        assert Matrix.from_dense([[1], [2]]).orientation == COL
+        assert Vector.from_coo([0], [1], size=1).diag().orientation == COL
+        for order in [ROW, COL]:
+            A = make(order)
+            # propagation does not override the shape rule either
+            assert A[:, [0]].new().orientation == COL
+            assert A[[0], :].new().orientation == ROW
+            assert A.T[:, [0]].new().orientation == COL
+            assert A[:, [0]].new(order=ROW).orientation == ROW
+            assert A[:, [0]].dup(clear=True).orientation == COL
+            # a copy keeps the orientation, as GrB_Matrix_dup does
+            B = A[[0], :].new(order=COL)
+            assert B.dup().orientation == COL
+            assert B.dup(float).orientation == COL
+
+
+@pytest.mark.skipif("not suitesparse")
+def test_views_refuse_orientation():
+    """A Vector or Scalar cast to a Matrix shares its handle; setting it would corrupt it."""
+    v = Vector.from_coo([0, 3], [1, 2], size=5)
+    M = v._as_matrix()
+    assert M.orientation == COL
+    with pytest.raises(TypeError, match="view of a Vector"):
+        M.orientation = ROW
+    assert v.size == 5
+    assert v._size == 5
+    assert v.nvals == 2
+    s = Scalar.from_value(1)
+    with pytest.raises(TypeError, match="view of a Scalar"):
+        s._as_matrix().orientation = ROW
+    assert s.value == 1
+
+
+def test_temporaries_follow_inputs(C):
+    """Internal temporaries take their input's layout whatever the config, so no transpose.
+
+    A Recorder shows the set on each temporary that the default would make rowwise.
+    """
+    D = C.dup()
+    for config in [{}, {"propagate_orientation": False}, {"matrix_orientation": ROW}]:
+        with gb.config.set(**config), gb.Recorder() as rec:
+            assert C.isequal(D)
+            assert C.isclose(D)
+            assert C.T.isequal(D.T)
+        sets = [line for line in rec.data if "GrB_Matrix_set_INT32" in line]
+        # M_isequal and M_isclose for C; C.T reads rowwise, so its M_isequal needs no set
+        assert len(sets) == 2, (config, rec.data)
+        assert all("GrB_COLMAJOR" in line for line in sets), sets
+    # The agg recipes
+    expected = C.reduce_rowwise(monoid.min).new()
+    with gb.config.set(propagate_orientation=False), gb.Recorder() as rec:
+        result = C.reduce_columnwise(gb.agg.argmin).new()
+        C.reduce_rowwise(gb.agg.first).new()
+    assert result.size == 4
+    assert expected.size == 3
+    sets = [line for line in rec.data if "GrB_Matrix_set_INT32" in line]
+    assert sets, rec.data
+    assert all("GrB_COLMAJOR" in line for line in sets), sets
 
 
 def test_vectors_scalars_masks_do_not_vote(C):

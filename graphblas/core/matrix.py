@@ -33,6 +33,8 @@ from .orientation import (
     _ORIENTATIONS,
     get_orientation,
     keeps_input_orientation,
+    like,
+    new_matrix_orientation,
     parse_order,
     resolve_orientation,
     set_new_orientation,
@@ -100,22 +102,22 @@ def _m_add_v(updater, left, right, op):
     full = Vector(right.dtype, left._nrows, name="v_full")
     full(**updater.opts)[:] = 0
     temp = full.outer(right, binary.second).new(
-        name="M_temp", mask=updater.kwargs.get("mask"), **updater.opts
+        name="M_temp", mask=updater.kwargs.get("mask"), order=like(left), **updater.opts
     )
     updater << left.ewise_add(temp, op)
 
 
 def _m_mult_v(updater, left, right, op):
-    updater << left.mxm(right.diag(name="M_temp"), get_semiring(monoid.any, op))
+    updater << left.mxm(right.diag(order=like(left), name="M_temp"), get_semiring(monoid.any, op))
 
 
 def _m_union_m(updater, left, right, left_default, right_default, op):
     mask = updater.kwargs.get("mask")
     opts = updater.opts
-    new_left = left.dup(op.type, clear=True)
+    new_left = left.dup(op.type, clear=True, order=like(left))
     new_left(mask=mask, **opts) << binary.second(right, left_default)
     new_left(mask=mask, **opts) << binary.first(left | new_left)
-    new_right = right.dup(op.type2, clear=True)
+    new_right = right.dup(op.type2, clear=True, order=like(right))
     new_right(mask=mask, **opts) << binary.second(left, right_default)
     new_right(mask=mask, **opts) << binary.first(right | new_right)
     updater << op(new_left & new_right)
@@ -125,7 +127,7 @@ def _m_union_v(updater, left, right, left_default, right_default, op):
     full = Vector(right.dtype, left._nrows, name="v_full")
     full(**updater.opts)[:] = 0
     temp = full.outer(right, binary.second).new(
-        name="M_temp", mask=updater.kwargs.get("mask"), **updater.opts
+        name="M_temp", mask=updater.kwargs.get("mask"), order=like(left), **updater.opts
     )
     updater << left.ewise_union(temp, op, left_default=left_default, right_default=right_default)
 
@@ -177,7 +179,7 @@ def _power(updater, A, n, op):
                     return
                 if square is None:
                     # Create `square = A @ A`
-                    square = square_expr.new(name="Squares", **opts)
+                    square = square_expr.new(name="Squares", order=like(A), **opts)
                 else:
                     # Compute `square << square @ square`
                     square(**opts) << square_expr
@@ -197,7 +199,7 @@ def _power(updater, A, n, op):
                 return
             elif result is A:
                 # Now we need to create a new matrix for the intermediate result
-                result = times(result, square).new(name="Power", **opts)
+                result = times(result, square).new(name="Power", order=like(A), **opts)
             else:
                 # Main branch: multiply `square` into `result`
                 result(**opts) << times(result, square)
@@ -206,7 +208,7 @@ def _power(updater, A, n, op):
             # We need to perform another squaring, so evaluate current `square_expr` first
             if square is None:
                 # Create `square`
-                square = square_expr.new(name="Squares", **opts)
+                square = square_expr.new(name="Squares", order=like(A), **opts)
             else:
                 # Compute `square`
                 square << square_expr
@@ -246,7 +248,7 @@ class Matrix(BaseType):
 
     def __new__(cls, dtype=FP64, nrows=0, ncols=0, *, order=None, name=None):
         # Internal callers pass an orientation resolve_orientation already returned
-        orientation = order if order in _ORIENTATIONS else resolve_orientation(order)
+        orientation = order if order is None or order in _ORIENTATIONS else parse_order(order)
         self = object.__new__(cls)
         try:
             self.dtype = lookup_dtype(dtype)
@@ -254,6 +256,8 @@ class Matrix(BaseType):
             _raise_dtype_or_arraylike("Matrix", dtype, exc)
         nrows = _as_scalar(nrows, _INDEX, is_cscalar=True)
         ncols = _as_scalar(ncols, _INDEX, is_cscalar=True)
+        if orientation is None:
+            orientation = resolve_orientation(None, shape=(nrows.value, ncols.value))
         self.name = f"M_{next(Matrix._name_counter)}" if name is None else name
         self.gb_obj = ffi_new("GrB_Matrix*")
         call("GrB_Matrix_new", [_Pointer(self), self.dtype, nrows, ncols])
@@ -558,7 +562,7 @@ class Matrix(BaseType):
         else:
             op = get_typed_op(binary.eq, self.dtype, other.dtype, kind="binary")
 
-        matches = Matrix(bool, self._nrows, self._ncols, name="M_isequal")
+        matches = Matrix(bool, self._nrows, self._ncols, order=like(self, other), name="M_isequal")
         matches(**opts) << self.ewise_mult(other, op)
         # ewise_mult performs intersection, so nvals will indicate mismatched empty values
         if matches._nvals != self._nvals:
@@ -605,7 +609,7 @@ class Matrix(BaseType):
             return _isclose_recipe(self, other, rel_tol, abs_tol, **opts)
 
         matches = self.ewise_mult(other, binary.isclose(rel_tol, abs_tol)).new(
-            bool, name="M_isclose", **opts
+            bool, order=like(self, other), name="M_isclose", **opts
         )
         # ewise_mult performs intersection, so nvals will indicate mismatched empty values
         if matches._nvals != self._nvals:
@@ -896,7 +900,7 @@ class Matrix(BaseType):
             # GrB_Matrix_dup keeps the orientation; a new Matrix must be given it
             orientation = None if use_dup else get_orientation(self)
         else:
-            orientation = resolve_orientation(order, [self])
+            orientation = resolve_orientation(order, [self], shape=self.shape)
             if use_dup and orientation is not None and orientation != get_orientation(self):
                 # Copy into the new orientation in one pass, not GrB_Matrix_dup and convert
                 use_dup = False
@@ -946,7 +950,7 @@ class Matrix(BaseType):
             dtype = self.dtype
         if type(k) is not Scalar:
             k = Scalar.from_value(k, INT64, is_cscalar=True, name="")
-        D = select.diag(self, k).new(dtype, name="Diag_temp", **opts)
+        D = select.diag(self, k).new(dtype, order=like(self), name="Diag_temp", **opts)
         k = k.value
         if k < 0:
             size = max(0, min(self._nrows + k, self._ncols))
@@ -1661,8 +1665,11 @@ class Matrix(BaseType):
             dtype = value.dtype
         else:
             dtype = lookup_dtype(dtype)
-        orientation = resolve_orientation(order)
+        shape = (maybe_integral(nrows), maybe_integral(ncols))
+        orientation = resolve_orientation(order, shape=shape)
         if backend == "suitesparse" and not dtype._is_udt:
+            if orientation is None:
+                orientation = new_matrix_orientation(*shape)
             # `Matrix.ss.import_fullr` does not yet handle all cases with UDTs
             if orientation == "columnwise":
                 return cls.ss.import_fullc(
@@ -1720,7 +1727,9 @@ class Matrix(BaseType):
         if values.ndim > 2 and dtype.np_type.subdtype is None:
             raise ValueError(f"values array must be 2d to create dense Matrix with dtype {dtype}")
         check_element_shape(values, dtype, 2)
-        orientation = resolve_orientation(order)
+        orientation = resolve_orientation(order, shape=values.shape[:2])
+        if orientation is None:
+            orientation = new_matrix_orientation(*values.shape[:2])
         if backend == "suitesparse":
             # Should we try to handle F-contiguous data w/o a copy?
             if orientation == "columnwise":
@@ -1802,7 +1811,9 @@ class Matrix(BaseType):
                     )
             dtype = unify(fill_value.dtype, self.dtype, is_left_scalar=True)
 
-        rv = self.dup(dtype, clear=True, name="to_dense", **opts)
+        # Rowwise whatever self is: the full result is read out rowwise, and transposing
+        # self's entries into it costs less than transposing the full result
+        rv = self.dup(dtype, clear=True, order="rowwise", name="to_dense", **opts)
         rv(**opts) << fill_value
         rv(self.S, **opts) << self
         return rv.to_dense(**opts)
@@ -3097,10 +3108,14 @@ class Matrix(BaseType):
             col_stop = max(0, ncols - col_offset)
         if self._is_transposed:
             chunk = (
-                self._matrix[col_start:col_stop, row_start:row_stop].new(name="M_repositioning").T
+                self._matrix[col_start:col_stop, row_start:row_stop]
+                .new(order=like(self._matrix), name="M_repositioning")
+                .T
             )
         else:
-            chunk = self[row_start:row_stop, col_start:col_stop].new(name="M_repositioning")
+            chunk = self[row_start:row_stop, col_start:col_stop].new(
+                order=like(self), name="M_repositioning"
+            )
         indices = (
             slice(row_start + row_offset, row_start + row_offset + chunk._nrows),
             slice(col_start + col_offset, col_start + col_offset + chunk._ncols),
@@ -3855,7 +3870,13 @@ def _vanilla_subassign_mask(self, mask, rows, cols, replace, opts):
             return mask
         rows = rows._py_index()
         cols = cols._py_index()
-        val = Matrix(mask.parent.dtype, nrows=self._nrows, ncols=self._ncols, name="M_temp")
+        val = Matrix(
+            mask.parent.dtype,
+            nrows=self._nrows,
+            ncols=self._ncols,
+            order=like(mask.parent),
+            name="M_temp",
+        )
         val(**opts)[rows, cols] = mask.parent
     elif is_rowwise:
         if not replace and cols.index is _ALL_INDICES:
@@ -3936,7 +3957,11 @@ class MatrixExpression(BaseExpression):
             return parse_order(order)
         # A custom recipe keeps its function and that function's arguments last
         args = self.args if self.cfunc_name is not None else self.args[:-2]
-        return resolve_orientation(None, [x for x in args if isinstance(x, _MATRIX_TYPES)])
+        return resolve_orientation(
+            None,
+            [x for x in args if isinstance(x, _MATRIX_TYPES)],
+            shape=(self._nrows, self._ncols),
+        )
 
     def _orient_cached(self, value, order):
         """Give the value autocompute cached the orientation a new Matrix would get."""
@@ -4085,9 +4110,8 @@ class MatrixIndexExpr(AmbiguousAssignOrExtract):
         if clear:
             if dtype is None:
                 dtype = self.dtype
-            return self.output_type(
-                dtype, *self.shape, order=resolve_orientation(order, [self.parent]), name=name
-            )
+            orientation = resolve_orientation(order, [self.parent], shape=self.shape)
+            return self.output_type(dtype, *self.shape, order=orientation, name=name)
         return self.new(dtype, mask=mask, order=order, name=name, **opts)
 
     # Begin auto-generated code: Matrix
@@ -4186,7 +4210,7 @@ class TransposedMatrix:
     def new(self, dtype=None, *, mask=None, order=None, name=None, **opts):
         if dtype is None:
             dtype = self.dtype
-        orientation = resolve_orientation(order, [self])
+        orientation = resolve_orientation(order, [self], shape=self.shape)
         output = Matrix(dtype, self._nrows, self._ncols, order=orientation, name=name)
         output(mask=mask, **opts) << self
         return output
@@ -4196,7 +4220,7 @@ class TransposedMatrix:
         if dtype is None:
             dtype = self.dtype
         if clear:
-            orientation = resolve_orientation(order, [self])
+            orientation = resolve_orientation(order, [self], shape=self.shape)
             return Matrix(dtype, self._nrows, self._ncols, order=orientation, name=name)
         return self.new(dtype, mask=mask, order=order, name=name, **opts)
 

@@ -78,7 +78,8 @@ class Mask:
             raise TypeError("order= may only be given for a Matrix mask")
         if mask is None:
             if self.parent.ndim == 2:
-                kwargs = {"order": resolve_orientation(order, [self.parent])}
+                shape = self.parent.shape
+                kwargs = {"order": resolve_orientation(order, [self.parent], shape=shape)}
             else:
                 kwargs = {}
             val = type(self.parent)(dtype, *self.parent.shape, name=name, **kwargs)

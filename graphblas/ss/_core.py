@@ -99,7 +99,8 @@ def concat(tiles, dtype=None, *, order=None, name=None, **opts):
         nrows = sum(row_tiles[0]._nrows for row_tiles in tiles)
         ncols = sum(tile._ncols for tile in tiles[0])
         # Vector and Scalar tiles are n-by-1 Matrix views by now, which do not vote
-        order = resolve_orientation(order, [tile for row in tiles for tile in row])
+        tiles_list = [tile for row in tiles for tile in row]
+        order = resolve_orientation(order, tiles_list, shape=(nrows, ncols))
         rv = Matrix(dtype, nrows=nrows, ncols=ncols, order=order, name=name)
         rv.ss._concat(tiles, m, n, opts)
     else:

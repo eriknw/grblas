@@ -6,6 +6,7 @@ from ..dtypes import BOOL
 from ..exceptions import OutOfMemory
 from .infix import _is_literal
 from .matrix import Matrix, TransposedMatrix
+from .orientation import like
 from .vector import Vector
 
 try:
@@ -125,7 +126,7 @@ def _update_matrix_array(arr, matrix, rows, row_offset, columns, column_offset, 
         if mask is None:
             submatrix = matrix
         else:
-            submatrix = Matrix("UINT8", matrix._nrows, matrix._ncols, name="")
+            submatrix = Matrix("UINT8", matrix._nrows, matrix._ncols, order=like(matrix), name="")
             if mask.structure:
                 submatrix(matrix.S)[...] = 0 if mask.complement else 1
             else:
@@ -138,7 +139,9 @@ def _update_matrix_array(arr, matrix, rows, row_offset, columns, column_offset, 
             columns = slice(None)
         if type(matrix) is TransposedMatrix:
             parent = matrix._matrix
-            submatrix = Matrix(parent.dtype, parent._nrows, parent._ncols, name="")
+            submatrix = Matrix(
+                parent.dtype, parent._nrows, parent._ncols, order=like(parent), name=""
+            )
             if parent._nvals > 0:  # pragma: no branch
                 # Get val to support iso-valued matrices
                 val = parent.reduce_scalar(monoid.any, allow_empty=False).new(name="")
@@ -149,14 +152,18 @@ def _update_matrix_array(arr, matrix, rows, row_offset, columns, column_offset, 
             submatrix = submatrix.T
         else:
             if mask is None:
-                submatrix = Matrix(matrix.dtype, matrix._nrows, matrix._ncols, name="")
+                submatrix = Matrix(
+                    matrix.dtype, matrix._nrows, matrix._ncols, order=like(matrix), name=""
+                )
                 # Get val to support iso-valued matrices
                 if matrix._nvals > 0:
                     val = matrix.reduce_scalar(monoid.any).new(name="")
                     submatrix(matrix.S)[rows, columns] = val
                     submatrix(submatrix.S)[...] = matrix
             else:
-                submatrix = Matrix("UINT8", matrix._nrows, matrix._ncols, name="")
+                submatrix = Matrix(
+                    "UINT8", matrix._nrows, matrix._ncols, order=like(matrix), name=""
+                )
                 if mask.structure:
                     submatrix(matrix.S)[rows, columns] = 0 if mask.complement else 1
                 else:
