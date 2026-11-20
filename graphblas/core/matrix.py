@@ -293,9 +293,39 @@ class Matrix(BaseType):
         self._parent = None
         if resolve:
             orientation = resolve_orientation(None, shape=(self._nrows, self._ncols))
+        self._start_orientation(orientation)
+        return self
+
+    @classmethod
+    def _new_output(cls, dtype, nrows, ncols, orientation, name):
+        """Return a new empty Matrix for an operation's result, as ``Matrix()`` would.
+
+        ``nrows`` and ``ncols`` are ints the operation already checked, and ``orientation``
+        is what resolve_orientation returned. Skipping Matrix()'s argument handling (a C
+        Scalar for each dimension) saves about 2 us, a third of a tiny operation. A Recorder
+        and any error take the full path.
+        """
+        if _is_recording():
+            order = _LIBRARY_DEFAULT if orientation is None else orientation
+            return cls(dtype, nrows, ncols, order=order, name=name)
+        try:
+            dtype = lookup_dtype(dtype)
+        except (ValueError, TypeError) as exc:
+            _raise_dtype_or_arraylike("Matrix", dtype, exc)
+        gb_obj = ffi_new("GrB_Matrix*")
+        if lib.GrB_Matrix_new(gb_obj, dtype._carg, nrows, ncols):
+            # Matrix() raises the error with the usual message
+            order = _LIBRARY_DEFAULT if orientation is None else orientation
+            return cls(dtype, nrows, ncols, order=order, name=name)  # pragma: no cover
+        self = cls._from_obj(gb_obj, dtype, nrows, ncols, name=name)
+        self._start_orientation(orientation)
+        return self
+
+    def _start_orientation(self, orientation):
+        """Give a Matrix fresh from GrB_Matrix_new ``orientation``; None keeps GrB's choice."""
         if orientation is None:
             self._orientation = None  # GrB_Matrix_new's choice, read when first needed
-            return self
+            return
         # What GrB_Matrix_new gave: SuiteSparse's shape rule, else its global format
         if self._ncols == 1:
             given = "columnwise"
@@ -310,7 +340,6 @@ class Matrix(BaseType):
             elif status := _matrix_set(self.gb_obj[0], _ORIENTATION_VALUES[orientation], _HINT):
                 check_status(status, self)  # pragma: no cover (safety)
         self._orientation = orientation
-        return self
 
     @classmethod
     def _from_obj(cls, gb_obj, dtype, nrows, ncols, *, parent=None, name=None):
@@ -4010,9 +4039,7 @@ class MatrixExpression(BaseExpression):
             dtype = self.dtype
         # A custom recipe's function and arguments tuple, last in args, do not vote
         order = resolve_orientation(order, self.args, (self._nrows, self._ncols))
-        if order is None:
-            order = _LIBRARY_DEFAULT  # resolved: do not resolve again
-        return Matrix(dtype, self._nrows, self._ncols, order=order, name=name)
+        return Matrix._new_output(dtype, self._nrows, self._ncols, order, name)
 
     def _resolved_orientation(self, order):
         """The orientation of a new Matrix computed from this expression."""
@@ -4266,7 +4293,7 @@ class TransposedMatrix:
         if dtype is None:
             dtype = self.dtype
         orientation = resolve_orientation(order, [self], shape=self.shape)
-        output = Matrix(dtype, self._nrows, self._ncols, order=orientation, name=name)
+        output = Matrix._new_output(dtype, self._nrows, self._ncols, orientation, name)
         output(mask=mask, **opts) << self
         return output
 
