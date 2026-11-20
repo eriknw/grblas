@@ -256,14 +256,14 @@ class Matrix(BaseType):
             _raise_dtype_or_arraylike("Matrix", dtype, exc)
         nrows = _as_scalar(nrows, _INDEX, is_cscalar=True)
         ncols = _as_scalar(ncols, _INDEX, is_cscalar=True)
-        if orientation is None:
-            orientation = resolve_orientation(None, shape=(nrows.value, ncols.value))
         self.name = f"M_{next(Matrix._name_counter)}" if name is None else name
         self.gb_obj = ffi_new("GrB_Matrix*")
         call("GrB_Matrix_new", [_Pointer(self), self.dtype, nrows, ncols])
         self._nrows = nrows.value
         self._ncols = ncols.value
         self._parent = None
+        if orientation is None:
+            orientation = resolve_orientation(None, shape=(self._nrows, self._ncols))
         if orientation is not None:
             set_new_orientation(self, orientation)
         return self
