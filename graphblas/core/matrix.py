@@ -1754,6 +1754,9 @@ class Matrix(BaseType):
         else:
             dtype = lookup_dtype(dtype)
         shape = (maybe_integral(nrows), maybe_integral(ncols))
+        if None not in shape:
+            # As ints: the import below would keep a Scalar as the Matrix's dimension
+            nrows, ncols = shape
         orientation = resolve_orientation(order, shape=shape)
         if backend == "suitesparse" and not dtype._is_udt:
             if orientation is None:

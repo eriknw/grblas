@@ -54,6 +54,8 @@ _HINT = lib.GrB_STORAGE_ORIENTATION_HINT
 _COLMAJOR = lib.GrB_COLMAJOR
 _matrix_get = lib.GrB_Matrix_get_INT32
 _matrix_set = lib.GrB_Matrix_set_INT32
+_global_get = lib.GrB_Global_get_INT32
+_GLOBAL = lib.GrB_GLOBAL
 _VALUES = {"rowwise": lib.GrB_ROWMAJOR, "columnwise": _COLMAJOR}
 _recorded_args = {}  # named C scalars for a Recorder; see _record_set
 _MATRIX_TYPES = ()  # (Matrix, TransposedMatrix), set by core/matrix.py, which imports this
@@ -62,11 +64,11 @@ _MATRIX_TYPES = ()  # (Matrix, TransposedMatrix), set by core/matrix.py, which i
 LIBRARY_DEFAULT = object()
 
 # Each Matrix caches its orientation in ``Matrix._orientation`` (see the comment there for
-# what keeps it right), and this module caches SuiteSparse's global orientation in
-# ``_global``. With VERIFY_CACHE, every use of a cached value first checks it against the C
-# library and raises AssertionError if it is stale. The test suite turns it on.
+# what keeps it right). With VERIFY_CACHE, every use of a cached value first checks it
+# against the C library and raises AssertionError if it is stale. The test suite turns it
+# on. SuiteSparse's global orientation is read each time, not cached: a raw GrB_Global_set,
+# the only way to change it under the vanilla backend, would leave a cache stale.
 VERIFY_CACHE = False
-_global = None  # "rowwise", "columnwise", or None when not read yet
 
 # The functions below read ``config.config``, the dict behind ``config.get``, which is
 # about 70 ns faster per read. donfig stores the keys with the underscores of
@@ -109,29 +111,12 @@ def _verify(matrix, cached):
 def global_orientation():
     """Return the orientation GrB_Matrix_new gives a Matrix with neither one row nor one column.
 
-    It is cached: ``gb.ss.config["format"] = ...`` clears the cache, but a raw GrB_Global_set
-    (or GxB_Global_Option_set of GxB_FORMAT) does not; call ``forget_global_orientation``
-    after one. A stale value gives a new Matrix the wrong orientation, never wrong values.
+    That is SuiteSparse's global format, ``gb.ss.config["format"]``.
     """
-    global _global
-    if _global is None or VERIFY_CACHE:
-        val = ffi.new("int32_t*")
-        if status := lib.GrB_Global_get_INT32(lib.GrB_GLOBAL, val, _HINT):  # pragma: no cover
-            raise RuntimeError(f"GrB_Global_get_INT32 failed with status {status}")
-        current = "columnwise" if val[0] == _COLMAJOR else "rowwise"
-        if _global is not None and _global != current:
-            raise AssertionError(
-                f"Stale cache of the global orientation: cached {_global!r}, but it is "
-                f"{current!r}. Call forget_global_orientation after a raw GrB_Global_set."
-            )
-        _global = current
-    return _global
-
-
-def forget_global_orientation():
-    """Clear the cache of SuiteSparse's global orientation, after it changed."""
-    global _global
-    _global = None
+    val = ffi.new("int32_t*")
+    if status := _global_get(_GLOBAL, val, _HINT):  # pragma: no cover (safety)
+        raise RuntimeError(f"GrB_Global_get_INT32 failed with status {status}")
+    return "columnwise" if val[0] == _COLMAJOR else "rowwise"
 
 
 def set_orientation(matrix, orientation):
@@ -231,18 +216,16 @@ def parse_order(order):
     return get_order(order)
 
 
-def _vote(matrix, rule):
-    """Return how a Matrix or TransposedMatrix votes, or None if it does not vote.
+def _layout(matrix):
+    """How a Matrix or TransposedMatrix is laid out (A.T opposite to A), for ``like``.
 
-    ``rule`` is how a TransposedMatrix votes, "effective" or "data".
+    None for a Matrix with one row or one column, whose layout follows its shape.
     """
     if matrix._nrows == 1 or matrix._ncols == 1:
         return None
-    if matrix._is_transposed and rule != "data":
-        if rule == "abstain":
-            return None
+    if matrix._is_transposed:
         return _FLIP[known_orientation(matrix._matrix)]
-    return known_orientation(matrix._matrix if matrix._is_transposed else matrix)
+    return known_orientation(matrix)
 
 
 def resolve_orientation(order=None, inputs=(), shape=None):
@@ -252,7 +235,7 @@ def resolve_orientation(order=None, inputs=(), shape=None):
     arguments; only Matrix and TransposedMatrix ones vote, and the caller leaves out masks.
     ``shape`` is the new Matrix's ``(nrows, ncols)``, when the caller knows it.
 
-    This runs for every new Matrix, so it inlines ``_vote``, ``propagates`` and
+    This runs for every new Matrix, so it inlines ``known_orientation``, ``propagates`` and
     ``default_orientation`` for their common cases.
     """
     if order is not None:
@@ -320,17 +303,15 @@ def like(*inputs):
     It is the layout of the first input that would vote, or None if no input votes. It
     ignores the config: nobody sees a temporary, so only speed counts, and a result laid
     out like its input is made without a transpose.
-    Inputs that are not Matrix or TransposedMatrix objects are skipped.
+    Inputs that are not Matrix or TransposedMatrix objects, such as expressions, are skipped.
     """
+    # _layout uses the "effective" rule whatever TRANSPOSED_VOTE says: a temporary made
+    # from A.T is laid out as A.T is (opposite to A), which makes it a copy of A's data,
+    # while A's own orientation would cost a transpose. TRANSPOSED_VOTE weighs what users
+    # see; a temporary is never seen.
     for x in inputs:
-        if getattr(x, "ndim", None) == 2 and hasattr(x, "_is_transposed"):
-            # The "effective" rule whatever TRANSPOSED_VOTE says: a temporary made from
-            # A.T is laid out as A.T is (opposite to A), which makes it a copy of A's data,
-            # while A's own orientation would cost a transpose. TRANSPOSED_VOTE weighs what
-            # users see; a temporary is never seen.
-            vote = _vote(x, "effective")
-            if vote is not None:
-                return vote
+        if isinstance(x, _MATRIX_TYPES) and (layout := _layout(x)) is not None:
+            return layout
     return None
 
 

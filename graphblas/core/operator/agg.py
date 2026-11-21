@@ -787,7 +787,9 @@ def _first_last(agg, updater, expr, opts, *, in_composite, last):
         else:
             rows, cols = positions, indices
         Matrix_ = type(expr._new_matrix(bool))
-        P = Matrix_.from_coo(rows, cols, True, nrows=A._nrows, ncols=A._ncols, order=like(A))
+        # The _new_matrix hook's class may not take order=; P has at most one entry per
+        # row or column, so its orientation hardly matters
+        P = Matrix_.from_coo(rows, cols, True, nrows=A._nrows, ncols=A._ncols)
         step2 = binary.first(A & P).new(order=like(A), **opts)
         if rowwise:
             updater << step2.reduce_rowwise(monoid.any)

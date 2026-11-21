@@ -29,13 +29,11 @@ def _default_config():
     prev = ffi.new("int32_t*")
     assert lib.GrB_Global_get_INT32(lib.GrB_GLOBAL, prev, hint) == 0
     assert lib.GrB_Global_set_INT32(lib.GrB_GLOBAL, lib.GrB_ROWMAJOR, hint) == 0
-    orient.forget_global_orientation()
     try:
         with gb.config.set(matrix_orientation=None, propagate_orientation=True):
             yield
     finally:
         assert lib.GrB_Global_set_INT32(lib.GrB_GLOBAL, prev[0], hint) == 0
-        orient.forget_global_orientation()
 
 
 def make(order, nrows=3, ncols=4, dtype=int):
@@ -479,30 +477,172 @@ def test_orientation_cache(R, monkeypatch):
     assert (D + D).new().orientation == ROW
 
 
-def test_global_orientation_cache(monkeypatch):
-    """``gb.ss.config["format"]`` clears the cached global; a raw GrB_Global_set does not."""
+def test_global_orientation():
+    """``Matrix()`` reads SuiteSparse's global orientation each time; nothing caches it.
+
+    Under the vanilla backend a raw GrB_Global_set is the only way to change it, so a cache
+    would go stale and leave a new Matrix stored the other way from what it reports.
+    """
     hint = lib.GrB_STORAGE_ORIENTATION_HINT
+    R = make(ROW)
     assert orient.global_orientation() == ROW
+    assert (R + R).new().orientation == ROW
     if suitesparse:
         gb.ss.config["format"] = "by_col"
         try:
             assert orient.global_orientation() == COL
-            assert Matrix(int, 3, 4, order=COL).orientation == COL
+            assert (R + R).new().orientation == ROW
+            assert Matrix(int, 3, 4).orientation == COL
         finally:
             gb.ss.config["format"] = "by_row"
-        assert orient.global_orientation() == ROW
     assert lib.GrB_Global_set_INT32(lib.GrB_GLOBAL, lib.GrB_COLMAJOR, hint) == 0
     try:
-        with pytest.raises(AssertionError, match="Stale cache of the global orientation"):
-            orient.global_orientation()
-        orient.forget_global_orientation()
         assert orient.global_orientation() == COL
-        # Matrix() skips a set that would change nothing, so it must know the global
-        assert Matrix(int, 3, 4, order=ROW).orientation == ROW
-        assert Matrix(int, 3, 4, order=COL).orientation == COL
+        for M in [
+            (R + R).new(),
+            (R @ R.T).new(),
+            unary.ainv(R).new(),
+            R.dup(float),
+            Matrix(int, 3, 4, order=ROW),
+        ]:
+            assert M._orientation == ROW
+            assert M.orientation == ROW
+        assert Matrix(int, 3, 4).orientation == COL
     finally:
         assert lib.GrB_Global_set_INT32(lib.GrB_GLOBAL, lib.GrB_ROWMAJOR, hint) == 0
-        orient.forget_global_orientation()
+
+
+@pytest.mark.parametrize("order", [ROW, COL])
+def test_cache_paths(order):
+    """Each path that sets or changes a Matrix's orientation leaves its cache right.
+
+    VERIFY_CACHE checks a cached value only where it is used, so this uses each one.
+    """
+    other = ROW if order == COL else COL
+
+    def check(M, expected=None):
+        """The cache agrees with C (or is empty), and C agrees with ``expected`` if given."""
+        val = ffi.new("int32_t*")
+        assert lib.GrB_Matrix_get_INT32(M.gb_obj[0], val, lib.GrB_STORAGE_ORIENTATION_HINT) == 0
+        actual = COL if val[0] == lib.GrB_COLMAJOR else ROW
+        assert M._orientation in {actual, None}
+        if expected is not None:
+            assert actual == expected
+        # a vote reads the cache, and VERIFY_CACHE checks it
+        assert (M + M).new().orientation == actual
+        assert M.orientation == actual
+        assert M._orientation == actual
+
+    A = make(order)
+    check(A, order)
+    check(A.dup(), order)
+    A.orientation = other
+    check(A, other)
+    with gb.config.set(matrix_orientation=other):
+        check(Matrix(int, 3, 4), other)
+        check(Matrix.from_coo([0, 2], [1, 3], [1, 2], nrows=3, ncols=4), other)
+    if not suitesparse:
+        return
+    A = make(order)
+    A.ss.config["format"] = "by_col" if other == COL else "by_row"
+    check(A, other)
+    for fmt in ["csr", "csc", "hypercsr", "hypercsc", "bitmapr", "bitmapc", "fullr", "fullc"]:
+        A = Matrix.from_dense(np.arange(12).reshape(3, 4), order=order)
+        A.orientation  # fill the cache
+        info = A.ss.unpack(fmt)
+        A.ss.pack_any(**info)
+        expected = COL if fmt.endswith("c") else ROW
+        check(A, expected)
+    # GxB_Matrix_sort stores its outputs in the direction it sorts, whatever they were
+    A = make(order)
+    with gb.config.set(matrix_orientation=other):
+        for direction in [ROW, COL]:
+            for M in A.ss.sort(order=direction):
+                check(M)
+    # _as_vector stores a one-column Matrix by column
+    M = Matrix.from_coo([0, 2], [0, 0], [1, 2], nrows=3, ncols=1, order=ROW)
+    M._as_vector()
+    assert M._orientation is None
+    assert M.orientation == COL
+
+
+def test_from_scalar_scalar_dimensions():
+    """``from_scalar`` with Scalar dimensions makes a Matrix with int dimensions.
+
+    The SuiteSparse import kept the Scalar, which an operation's result then inherited.
+    """
+    A = Matrix.from_scalar(1, Scalar.from_value(3), Scalar.from_value(4))
+    assert type(A._nrows) is int
+    assert type(A._ncols) is int
+    B = (A + A).new()
+    assert (type(B._nrows), type(B._ncols)) == (int, int)
+    assert B.shape == (3, 4)
+
+
+def test_vote_counting():
+    """Three or more votes: one disagreement makes the inputs mixed for good."""
+    R, C = make(ROW), make(COL)
+    assert orient.resolve_orientation(None, [R, C, C], (3, 4)) is None
+    assert orient.resolve_orientation(None, [C, R, C], (3, 4)) is None
+    assert orient.resolve_orientation(None, [C, C, C], (3, 4)) == COL
+    with gb.config.set(matrix_orientation=COL):
+        assert orient.resolve_orientation(None, [C, C, R], (3, 4)) == COL
+    with gb.config.set(matrix_orientation=ROW):
+        assert orient.resolve_orientation(None, [R, C, C], (3, 4)) == ROW
+    if suitesparse:
+        assert gb.ss.concat([[R, C, C]]).orientation == ROW
+        assert gb.ss.concat([[C, C, C]]).orientation == COL
+    # A Matrix with one row or one column does not vote, whatever it is stored as
+    row = Matrix.from_coo([0], [1], [1], nrows=1, ncols=4, order=COL)
+    col = Matrix.from_coo([1], [0], [1], nrows=3, ncols=1, order=ROW)
+    assert row.orientation == COL
+    assert col.orientation == ROW
+    for inputs in [[row, R], [R, row], [col, R], [R, col, row]]:
+        assert orient.resolve_orientation(None, inputs, (3, 4)) == ROW
+        assert orient.resolve_orientation(None, [*inputs, C], (3, 4)) is None
+    assert orient.resolve_orientation(None, [row, col], (3, 4)) is None
+    assert col.mxm(row).new().orientation == ROW  # the C default, not row's or col's
+
+
+def _temporaries_by_column(records):
+    """Map each Matrix an operation wrote into during ``records`` to: was it set columnwise?
+
+    Only matrices with more than one row and column count; P in first/last is built, not
+    written by an operation.
+    """
+    new = {}
+    for line in records:
+        if line.startswith("GrB_Matrix_new(&"):
+            name, _, nrows, ncols = line[len("GrB_Matrix_new(&") : -2].split(", ")
+            if int(nrows) > 1 and int(ncols) > 1:
+                new[name] = False
+        elif line.startswith("GrB_Matrix_set_INT32(") and "GrB_COLMAJOR" in line:
+            new[line[len("GrB_Matrix_set_INT32(") :].split(",")[0]] = True
+    ops = ("GrB_Matrix_apply", "GrB_Matrix_eWise", "GrB_mxm", "GrB_Matrix_select")
+    written = {line.split("(")[1].split(",")[0] for line in records if line.startswith(ops)}
+    return {name: new[name] for name in written if name in new}
+
+
+@pytest.mark.parametrize("aggname", ["first", "last", "argmin", "argmax"])
+def test_agg_temporaries(C, aggname):
+    """The agg recipes lay out their Matrix temporaries like their columnwise input."""
+    agg = getattr(gb.agg, aggname)
+    with gb.config.set(propagate_orientation=False), gb.Recorder() as rec:
+        C.reduce_rowwise(agg).new(name="out_rows")
+        C.reduce_columnwise(agg).new(name="out_cols")
+    temps = _temporaries_by_column(rec.data)
+    assert all(temps.values()), (temps, rec.data)
+    if not suitesparse:
+        # first, last, argmin and argmax each make one through an apply
+        assert temps, rec.data
+
+
+def test_to_dense_temporary(C):
+    """``to_dense(fill_value)`` fills a rowwise temporary, read out rowwise without a transpose."""
+    with gb.Recorder() as rec:
+        dense = C.to_dense(0)
+    assert not [line for line in rec.data if "GrB_COLMAJOR" in line], rec.data
+    np.testing.assert_array_equal(dense, make(ROW).to_dense(0))
 
 
 def test_temporaries_follow_inputs(C):
