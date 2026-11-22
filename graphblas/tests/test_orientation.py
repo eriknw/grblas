@@ -436,9 +436,10 @@ def test_views_refuse_orientation():
 
 
 def test_orientation_cache(R, monkeypatch):
-    """Each path that changes a Matrix's orientation in place clears its cached orientation.
+    """Each path that changes a Matrix's orientation in place calls ``orientation.forget``.
 
-    The test suite runs with VERIFY_CACHE, so a stale cache raises wherever it is used.
+    The test suite runs with VERIFY_CACHE, so ``forget`` refreshes the cache instead of
+    clearing it, and a stale cache raises wherever it is used.
     """
     assert orient.VERIFY_CACHE  # set by conftest.py
     assert R._orientation == ROW
@@ -446,12 +447,12 @@ def test_orientation_cache(R, monkeypatch):
     assert R.T.new()._orientation == ROW
     if suitesparse:
         R.ss.config["format"] = "by_col"
-        assert R._orientation is None
+        assert R._orientation == COL
         assert (R + R).new().orientation == COL
         info = R.ss.unpack("csr")
-        assert R._orientation is None
+        assert R._orientation == ROW
         R.ss.pack_csr(**info)
-        assert R._orientation is None
+        assert R._orientation == ROW
         assert (R + R).new().orientation == ROW
         info = R.ss.unpack("csc")
         R.ss.pack_any(**info)
@@ -459,7 +460,7 @@ def test_orientation_cache(R, monkeypatch):
         col = Matrix.from_coo([0, 2], [0, 0], [1, 2], nrows=3, ncols=1)
         col.ss.config["format"] = "by_row"
         col._as_vector()
-        assert col._orientation is None
+        assert col._orientation == COL
         assert col.orientation == COL
     # A raw C call bypasses the cache; VERIFY_CACHE catches the stale value
     hint = lib.GrB_STORAGE_ORIENTATION_HINT
@@ -475,6 +476,41 @@ def test_orientation_cache(R, monkeypatch):
     assert (D + D).new().isequal((make(ROW) + make(ROW)).new())
     assert D.orientation == ROW  # reading refreshes the cache
     assert (D + D).new().orientation == ROW
+
+
+def test_forget():
+    """``orientation.forget`` after an in-place change through C leaves no stale cache."""
+    hint = lib.GrB_STORAGE_ORIENTATION_HINT
+    D = make(ROW)
+    assert lib.GrB_Matrix_set_INT32(D.gb_obj[0], lib.GrB_COLMAJOR, hint) == 0
+    orient.forget(D)
+    assert (D + D).new().orientation == COL
+
+
+@pytest.mark.parametrize(
+    "how", ["Matrix", "from_coo", "from_csr", "from_dcsr", "diag", "apply", "pickle"]
+)
+def test_verify_cache_fills_new_matrices(how):
+    """Under VERIFY_CACHE a new Matrix starts with its orientation cached, also where the
+    default leaves it unknown, so an in-place change without ``forget`` is caught at the next
+    use.
+    """
+    assert orient.VERIFY_CACHE  # set by conftest.py
+    B = Matrix.from_coo([0, 1], [1, 2], [1, 2], nrows=3, ncols=4)
+    A = {
+        "Matrix": lambda: Matrix(int, 3, 4),
+        "from_coo": lambda: B,
+        "from_csr": lambda: Matrix.from_csr([0, 1, 2, 2], [1, 2], [1, 2], ncols=4),
+        "from_dcsr": lambda: Matrix.from_dcsr([0, 1], [0, 1, 2], [1, 2], [1, 2], nrows=3, ncols=4),
+        "diag": lambda: Vector.from_coo([0, 2], [1, 2], size=4).diag(),
+        "apply": lambda: B.apply(unary.ainv).new(),
+        "pickle": lambda: pickle.loads(pickle.dumps(B)),
+    }[how]()
+    assert A._orientation == ROW
+    hint = lib.GrB_STORAGE_ORIENTATION_HINT
+    assert lib.GrB_Matrix_set_INT32(A.gb_obj[0], lib.GrB_COLMAJOR, hint) == 0
+    with pytest.raises(AssertionError, match="Stale orientation cache"):
+        (A + A).new()
 
 
 def test_global_orientation():
@@ -562,7 +598,7 @@ def test_cache_paths(order):
     # _as_vector stores a one-column Matrix by column
     M = Matrix.from_coo([0, 2], [0, 0], [1, 2], nrows=3, ncols=1, order=ROW)
     M._as_vector()
-    assert M._orientation is None
+    assert M._orientation == COL
     assert M.orientation == COL
 
 

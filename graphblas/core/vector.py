@@ -729,12 +729,13 @@ class Vector(BaseType):
 
         """
         from .matrix import Matrix
-        from .orientation import resolve_orientation, set_new_orientation
+        from .orientation import forget, resolve_orientation, set_new_orientation
 
         k = _as_scalar(k, INT64, is_cscalar=True)
         n = self._size + abs(k.value)
         rv = Matrix._from_obj(ffi_new("GrB_Matrix*"), self.dtype, n, n, name=name)
         call("GrB_Matrix_diag", [_Pointer(rv), self, k])
+        forget(rv)  # (fills the cache under VERIFY_CACHE)
         if (orientation := resolve_orientation(order, shape=(n, n))) is not None:
             set_new_orientation(rv, orientation)
         return rv

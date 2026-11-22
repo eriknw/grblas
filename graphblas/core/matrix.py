@@ -250,19 +250,21 @@ class Matrix(BaseType):
     # ``_orientation`` caches how the Matrix is stored, "rowwise" or "columnwise", or is None
     # when not known yet, so that voting for a new Matrix's orientation
     # (core/orientation.py) needs no GrB_Matrix_get. It is set where python-graphblas sets
-    # or reads the orientation, and cleared by every python-graphblas path that can change
-    # it in place:
+    # or reads the orientation, and dropped with ``orientation.forget`` by every
+    # python-graphblas path that can change it in place:
     #   - the ``orientation`` setter (it sets it);
     #   - ``ss.config["format"] = ...`` (MatrixConfig.__setitem__), which ``_as_vector`` uses;
     #   - every ``ss.pack_*`` and ``ss.unpack*`` method (wrapped in core/ss/matrix.py);
     #   - ``ss.sort``'s outputs, which GxB_Matrix_sort stores in the direction it sorts.
     # Updates keep the orientation: ``<<``, assign, ``del``, ``clear``, ``resize``,
     # ``build``, ``ss.concat`` and ``ss.build_diag`` into this Matrix, and
-    # ``ss.reshape(inplace=True)``. Raw C calls on ``gb_obj`` bypass the cache:
-    # GrB_Matrix_set_INT32 or GxB_Matrix_Option_set of the format, GxB_Matrix_pack_* and
-    # unpack_*, or another library given the handle. A stale cache can give a new Matrix the
-    # wrong orientation, never wrong values. ``A.orientation`` always reads the C library
-    # and refreshes the cache, and orientation.VERIFY_CACHE (on in the tests) checks it.
+    # ``ss.reshape(inplace=True)``. Code in python-graphblas that changes a Matrix's storage
+    # through C calls of its own (a GxB_Container load, GxB_Matrix_pack_* or unpack_*,
+    # GrB_Matrix_set_INT32 or GxB_Matrix_Option_set of the format) must call ``forget``
+    # after them. Raw C calls from outside, or another library given the handle, bypass the
+    # cache. A stale cache can give a new Matrix the wrong orientation, never wrong values.
+    # ``A.orientation`` always reads the C library and refreshes the cache, and
+    # orientation.VERIFY_CACHE (on in the tests) checks it.
     __slots__ = "_nrows", "_ncols", "_parent", "_orientation"
     ndim = 2
     _is_transposed = False
@@ -324,7 +326,11 @@ class Matrix(BaseType):
     def _start_orientation(self, orientation):
         """Give a Matrix fresh from GrB_Matrix_new ``orientation``; None keeps GrB's choice."""
         if orientation is None:
-            self._orientation = None  # GrB_Matrix_new's choice, read when first needed
+            # GrB_Matrix_new's choice, read when first needed (at once under VERIFY_CACHE)
+            if _orientation_rules.VERIFY_CACHE:
+                get_orientation(self)
+            else:
+                self._orientation = None
             return
         # What GrB_Matrix_new gave: SuiteSparse's shape rule, else its global format
         if self._ncols == 1:
@@ -351,6 +357,8 @@ class Matrix(BaseType):
         self._ncols = ncols
         self._parent = parent
         self._orientation = None
+        if _orientation_rules.VERIFY_CACHE and gb_obj[0]:
+            get_orientation(self)  # fill the cache for the checks; see VERIFY_CACHE
         return self
 
     def __del__(self):
@@ -1407,6 +1415,7 @@ class Matrix(BaseType):
                 fmt,
             ],
         )
+        _orientation_rules.forget(rv)  # (fills the cache under VERIFY_CACHE)
         return rv
 
     @classmethod

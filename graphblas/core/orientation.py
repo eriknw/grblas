@@ -65,9 +65,12 @@ LIBRARY_DEFAULT = object()
 
 # Each Matrix caches its orientation in ``Matrix._orientation`` (see the comment there for
 # what keeps it right). With VERIFY_CACHE, every use of a cached value first checks it
-# against the C library and raises AssertionError if it is stale. The test suite turns it
-# on. SuiteSparse's global orientation is read each time, not cached: a raw GrB_Global_set,
-# the only way to change it under the vanilla backend, would leave a cache stale.
+# against the C library and raises AssertionError if it is stale. It also fills the cache
+# of a new Matrix, and ``forget`` refreshes the cache instead of clearing it, so that a
+# path that changes a Matrix in place without calling ``forget`` leaves a stale value for
+# the checks to find. The test suite turns it on. SuiteSparse's global orientation is read
+# each time, not cached: a raw GrB_Global_set, the only way to change it under the
+# vanilla backend, would leave a cache stale.
 VERIFY_CACHE = False
 
 # The functions below read ``config.config``, the dict behind ``config.get``, which is
@@ -104,8 +107,21 @@ def _verify(matrix, cached):
         raise AssertionError(
             f"Stale orientation cache for Matrix {matrix.name}: cached {cached!r}, but it is "
             f"stored {current!r}. A path that changes a Matrix's orientation in place must "
-            "clear Matrix._orientation."
+            "call orientation.forget on it."
         )
+
+
+def forget(matrix):
+    """Drop a Matrix's cached orientation, after something may have changed it in place.
+
+    Call it after a C call that can change how the Matrix is stored without
+    python-graphblas setting the orientation: a GxB_Container load, a pack or an unpack, or
+    a format option. With VERIFY_CACHE it reads the C library instead (see VERIFY_CACHE).
+    """
+    if VERIFY_CACHE:
+        get_orientation(matrix)
+    else:
+        matrix._orientation = None
 
 
 def global_orientation():

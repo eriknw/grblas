@@ -18,6 +18,7 @@ from ...exceptions import (
 from .. import NULL, _has_numba, ffi, lib
 from ..base import call
 from ..operator import get_typed_op
+from ..orientation import forget as forget_orientation
 from ..orientation import (
     get_orientation,
     keeps_input_orientation,
@@ -260,7 +261,7 @@ class MatrixConfig(BaseConfig):
     def __setitem__(self, key, val):
         super().__setitem__(key, val)
         # "format" changes the orientation in place; see the comment on Matrix._orientation
-        self._parent._orientation = None
+        forget_orientation(self._parent)
 
 
 class ss:
@@ -4031,6 +4032,7 @@ class ss:
                 get_descriptor(**opts),
             ],
         )
+        forget_orientation(rv)  # (fills the cache under VERIFY_CACHE)
         # GxB_Matrix_reshapeDup keeps the orientation of the parent. ``order`` here is the
         # order to read and fill elements in, not the orientation of the new Matrix.
         if not keeps_input_orientation(None):
@@ -4284,7 +4286,7 @@ class ss:
         # GxB_Matrix_sort stores its outputs in the direction it sorts; see Matrix._orientation
         for M in (C, P):
             if M is not None:
-                M._orientation = None
+                forget_orientation(M)
         return C, P
 
     def serialize(self, compression="default", level=None, **opts):
@@ -4416,7 +4418,7 @@ def _clears_orientation(method):
         try:
             return method(self, *args, **kwargs)
         finally:
-            self._parent._orientation = None
+            forget_orientation(self._parent)
 
     return inner
 
