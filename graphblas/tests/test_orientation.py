@@ -823,6 +823,26 @@ def test_autocompute_cache(order):
         assert expr.new().orientation == order
 
 
+def test_new_tells_matrix_expressions_by_type():
+    """``BaseExpression.new`` takes ``order=``, and orients a value autocompute cached, only
+    for an expression that makes a Matrix, not for every 2-d one (a Tensor's is 2-d too).
+    """
+    from graphblas.core.base import BaseExpression
+
+    class TwoD(BaseExpression):
+        """A 2-d expression whose result is not a Matrix."""
+
+        ndim = 2
+        output_type = Vector
+
+    v = Vector.from_coo([0, 2], [1, 2], size=3)
+    expr = TwoD("apply", None, [v, None, None], dtype=v.dtype, expr_repr="{0.name}")
+    expr._value = v  # as autocompute leaves it
+    with pytest.raises(TypeError, match="order= is only for a new Matrix, not a Vector"):
+        expr.new(order=ROW)
+    assert expr.new() is v
+
+
 @pytest.mark.parametrize("order", [ROW, COL])
 def test_pickle(order):
     """Pickling keeps the orientation on both backends."""

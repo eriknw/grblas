@@ -4011,6 +4011,7 @@ class MatrixExpression(BaseExpression):
     __slots__ = "_ncols", "_nrows"
     ndim = 2
     output_type = Matrix
+    _makes_matrix = True
     _is_transposed = False
     __networkx_backend__ = "graphblas"
     __networkx_plugin__ = "graphblas"

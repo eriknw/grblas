@@ -596,6 +596,9 @@ class BaseExpression:
     )
     output_type = None
     _is_scalar = False
+    # Whether ``new`` makes a Matrix and so takes ``order=`` (MatrixExpression). It is not
+    # ``ndim == 2``: a 2-d expression of another kind, such as a Tensor's, makes no Matrix.
+    _makes_matrix = False
     __array_priority__ = BaseType.__array_priority__  # numpy's operators defer to ours
 
     def __init__(
@@ -638,8 +641,8 @@ class BaseExpression:
         return self._new(dtype, mask, name, **opts)
 
     def _new(self, dtype, mask, name, is_cscalar=None, order=None, **opts):
-        if order is not None and self.ndim != 2:
-            # MatrixExpression.new passes it; here it came in a Scalar's ``**opts``
+        if order is not None and not self._makes_matrix:
+            # MatrixExpression.new passes it; here it came in another expression's ``**opts``
             raise TypeError(f"order= is only for a new Matrix, not a {self.output_type.__name__}")
         if (
             mask is None
@@ -652,7 +655,7 @@ class BaseExpression:
             if self._is_scalar and self._value._is_cscalar != is_cscalar:
                 return self._value.dup(is_cscalar=is_cscalar, name=name)
             rv = self._value
-            if self.ndim == 2:
+            if self._makes_matrix:
                 self._orient_cached(rv, order)
             if name is not None:
                 rv.name = name
