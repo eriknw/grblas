@@ -753,6 +753,9 @@ def test_diagonals_from_vectors_do_not_vote(C, monkeypatch):
         assert (C @ gb.ss.diag(v)).new().orientation == COL
         assert (C @ gb.ss.diag(v, order=ROW)).new().orientation == ROW
         D = gb.ss.diag(v)
+        D.ss.config["hyper_switch"] = 0.5  # options other than the format leave it out
+        D.ss.config["sparsity_control"] = "sparse"
+        assert (C @ D).new().orientation == COL
         D.ss.config["format"] = "by_row"
         assert (C @ D).new().orientation == ROW
     # order= makes it vote: mixed, so the default decides

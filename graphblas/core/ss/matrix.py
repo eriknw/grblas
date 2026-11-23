@@ -260,8 +260,10 @@ class MatrixConfig(BaseConfig):
 
     def __setitem__(self, key, val):
         super().__setitem__(key, val)
-        # "format" changes the orientation in place; see the comment on Matrix._orientation
-        forget_orientation(self._parent)
+        if key.lower() == "format":
+            # It changes the orientation in place; see the comment on Matrix._orientation.
+            # Only it: forget also makes a diagonal from a Vector vote.
+            forget_orientation(self._parent)
 
 
 class ss:
