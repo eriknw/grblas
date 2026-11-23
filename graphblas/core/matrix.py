@@ -268,10 +268,10 @@ class Matrix(BaseType):
     #
     # ``_abstains`` is True for a Matrix that ``Vector.diag`` or ``gb.ss.diag`` made from a
     # Vector without ``order=``. It does not vote (core/orientation.py): nobody chose its
-    # orientation, and a diagonal costs little to read either way, so a vote it made mixed
-    # would let the default pick against the other inputs, at the cost of a transpose of a
-    # large result. Setting its orientation, or ``forget``, makes it vote; other updates
-    # leave it, as they leave the orientation.
+    # orientation, and a diagonal is cheap in either layout. Had it voted, ``A @ v.diag()``
+    # of a columnwise A would be a mixed vote, which the default decides, at the cost of a
+    # transpose of the result. Setting its orientation, or ``forget``, makes it vote; other
+    # updates leave it, as they leave the orientation.
     __slots__ = "_nrows", "_ncols", "_parent", "_orientation", "_abstains"
     ndim = 2
     _is_transposed = False
@@ -310,8 +310,8 @@ class Matrix(BaseType):
     def _new_output(cls, dtype, nrows, ncols, orientation, name):
         """Return a new empty Matrix for an operation's result, as ``Matrix()`` would.
 
-        ``nrows`` and ``ncols`` are ints the operation already checked, and ``orientation``
-        is what resolve_orientation returned. Skipping Matrix()'s argument handling (a C
+        ``nrows`` and ``ncols`` come from the operation's inputs, and ``orientation`` is
+        what resolve_orientation returned. Skipping Matrix()'s argument handling (a C
         Scalar for each dimension) saves about 2 us, a third of a tiny operation. A Recorder,
         dimensions that are not ints, and any error take the full path.
         """

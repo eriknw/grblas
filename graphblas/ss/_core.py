@@ -39,8 +39,8 @@ def diag(x, k=0, dtype=None, *, order=None, name=None, **opts):
         and ``k<0`` for diagonals below the main diagonal.
     order : {"rowwise", "columnwise"}, optional
         Storage orientation of a new Matrix (see ``Matrix.orientation``).
-        Only for a Vector ``x``. As for ``Vector.diag``, a Matrix made without it does not
-        vote for the orientation of results computed from it.
+        Only for a Vector ``x``. As for ``Vector.diag``, a Matrix made without it leaves
+        the orientation of results computed from it to their other inputs.
 
     See Also
     --------

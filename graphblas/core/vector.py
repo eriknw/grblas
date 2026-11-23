@@ -720,8 +720,8 @@ class Vector(BaseType):
         order : {"rowwise", "columnwise"}, optional
             Storage orientation of the Matrix. The default is
             ``graphblas.config["matrix_orientation"]``; see ``Matrix.orientation``.
-            Without ``order=``, the Matrix does not vote for the orientation of results
-            computed from it, so ``A @ v.diag()`` is oriented like ``A``.
+            Without ``order=``, the Matrix leaves the orientation of results computed from
+            it to their other inputs, so ``A @ v.diag()`` is oriented like ``A``.
         name : str, optional
             Name to give the new Matrix.
 
