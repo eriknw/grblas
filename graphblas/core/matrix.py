@@ -316,8 +316,8 @@ class Matrix(BaseType):
         dimensions that are not ints, and any error take the full path.
         """
         if type(nrows) is not int or type(ncols) is not int or _is_recording():
-            # A Matrix imported with NumPy or Scalar dimensions keeps them, as from
-            # ``ss.import_any`` without nrows; Matrix() gives its result ints.
+            # A NumPy integer or a Scalar that some caller stored as a dimension; Matrix()
+            # gives the result ints
             order = _LIBRARY_DEFAULT if orientation is None else orientation
             return cls(dtype, nrows, ncols, order=order, name=name)
         try:

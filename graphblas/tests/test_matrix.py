@@ -2642,31 +2642,18 @@ def test_ss_import_on_view():
     assert C.isequal(D)
 
 
-@pytest.mark.skipif("not suitesparse")
-def test_results_of_imports_have_int_dimensions():
-    """An operation on a Matrix imported with NumPy or Scalar dimensions, which it keeps,
-    makes a result with int dimensions: the shortcut that makes results must not pass the
-    import's dimensions on.
+def test_results_have_int_dimensions():
+    """An operation's result has int dimensions even when an input holds a NumPy integer or a
+    Scalar as a dimension, as Matrix() would give it. Code that sets a Matrix's dimensions
+    itself can leave one there.
     """
-    A = Matrix.ss.import_csr(
-        indptr=np.array([0, 1, 1, 1]),
-        col_indices=np.array([1]),
-        values=np.array([1.0]),
-        nrows=np.int32(3),
-        ncols=Scalar.from_value(4),
-    )
-    B = Matrix.ss.import_any(
-        rows=np.array([0, 2]),
-        indptr=np.array([0, 1, 2]),
-        col_indices=np.array([1, 3]),
-        values=np.array([1, 2]),
-    )
-    assert (type(A._nrows), type(A._ncols)) == (np.int32, Scalar)
-    assert (type(B._nrows), type(B._ncols)) == (np.uint64, np.uint64)  # from the indices
-    for C in [(A + A).new(), A.T.new(), unary.ainv(A).new(), (B + B).new(), B.T.new()]:
+    A = Matrix.from_coo([0, 1], [1, 2], [1.0, 2.0], nrows=3, ncols=4)
+    A._nrows = np.int32(3)
+    A._ncols = Scalar.from_value(4)
+    for C in [(A + A).new(), A.T.new(), unary.ainv(A).new()]:
         assert (type(C._nrows), type(C._ncols)) == (int, int)
     assert (A + A).new().shape == (3, 4)
-    assert B.T.new().shape == (4, 3)
+    assert A.T.new().shape == (4, 3)
 
 
 @pytest.mark.skipif("not suitesparse")
