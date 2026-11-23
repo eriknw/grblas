@@ -253,9 +253,9 @@ class Matrix(BaseType):
         """Return a new empty Matrix for an operation's result, as ``Matrix()`` would.
 
         ``nrows`` and ``ncols`` come from the operation's inputs. Skipping Matrix()'s
-        argument handling (a C Scalar for each dimension) saves about 2 us, a third of a
-        tiny operation. A Recorder, dimensions that are not ints, and any error take the
-        full path.
+        argument handling, which makes a C Scalar for each dimension, speeds up tiny
+        operations. A Recorder, dimensions that are not ints, and any error take the full
+        path.
         """
         if type(nrows) is not int or type(ncols) is not int or _is_recording():
             # A NumPy integer or a Scalar that some caller stored as a dimension; Matrix()
