@@ -270,8 +270,10 @@ class Matrix(BaseType):
     # Vector without ``order=``. It does not vote (core/orientation.py): nobody chose its
     # orientation, and a diagonal is cheap in either layout. Had it voted, ``A @ v.diag()``
     # of a columnwise A would be a mixed vote, which the default decides, at the cost of a
-    # transpose of the result. Setting its orientation, or ``forget``, makes it vote; other
-    # updates leave it, as they leave the orientation.
+    # transpose. Setting its orientation, or ``forget``, makes it vote; other updates leave
+    # it, as they leave the orientation. A copy, ``D.dup()``, keeps D's orientation, as any
+    # copy does; a result computed from D alone, such as ``D.apply(op).new()``, takes the
+    # default.
     __slots__ = "_nrows", "_ncols", "_parent", "_orientation", "_abstains"
     ndim = 2
     _is_transposed = False
@@ -311,8 +313,8 @@ class Matrix(BaseType):
         """Return a new empty Matrix for an operation's result, as ``Matrix()`` would.
 
         ``nrows`` and ``ncols`` come from the operation's inputs, and ``orientation`` is
-        what resolve_orientation returned. Skipping Matrix()'s argument handling (a C
-        Scalar for each dimension) saves about 2 us, a third of a tiny operation. A Recorder,
+        what resolve_orientation returned. Skipping Matrix()'s argument handling, which
+        makes a C Scalar for each dimension, speeds up tiny operations. A Recorder,
         dimensions that are not ints, and any error take the full path.
         """
         if type(nrows) is not int or type(ncols) is not int or _is_recording():

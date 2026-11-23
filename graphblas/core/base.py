@@ -597,7 +597,7 @@ class BaseExpression:
     output_type = None
     _is_scalar = False
     # Whether ``new`` makes a Matrix and so takes ``order=`` (MatrixExpression). It is not
-    # ``ndim == 2``: a 2-d expression of another kind, such as a Tensor's, makes no Matrix.
+    # ``ndim == 2``: an expression with two dimensions may make something other than a Matrix.
     _makes_matrix = False
     __array_priority__ = BaseType.__array_priority__  # numpy's operators defer to ours
 

@@ -340,8 +340,9 @@ def like(*inputs):
 def keeps_input_orientation(order):
     """Whether a copy of one Matrix, such as ``A.dup()``, takes A's orientation.
 
-    It does when ``resolve_orientation(order, [A])`` would return A's orientation without
-    asking A. The C calls that copy (``GrB_Matrix_dup``) keep it already, so the caller
-    can skip the get and set.
+    It does when no ``order=`` is given and propagation is on, also for a diagonal that
+    does not vote (``Matrix._abstains``): a copy keeps the orientation of what it copies.
+    The C calls that copy (``GrB_Matrix_dup``) keep it already, so the caller can skip the
+    get and set.
     """
     return order is None and propagates()

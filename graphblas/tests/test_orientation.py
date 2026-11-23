@@ -488,7 +488,7 @@ def test_forget():
 
 
 @pytest.mark.parametrize(
-    "how", ["Matrix", "from_coo", "from_csr", "from_dcsr", "diag", "apply", "pickle"]
+    "how", ["Matrix", "from_coo", "from_csr", "from_dcsr", "diag", "outer", "pickle"]
 )
 def test_verify_cache_fills_new_matrices(how):
     """Under VERIFY_CACHE a new Matrix starts with its orientation cached, also where the
@@ -497,13 +497,16 @@ def test_verify_cache_fills_new_matrices(how):
     """
     assert orient.VERIFY_CACHE  # set by conftest.py
     B = Matrix.from_coo([0, 1], [1, 2], [1, 2], nrows=3, ncols=4)
+    v = Vector.from_coo([0, 2], [1, 2], size=3)
+    w = Vector.from_coo([1, 3], [1, 2], size=4)
     A = {
         "Matrix": lambda: Matrix(int, 3, 4),
         "from_coo": lambda: B,
         "from_csr": lambda: Matrix.from_csr([0, 1, 2, 2], [1, 2], [1, 2], ncols=4),
         "from_dcsr": lambda: Matrix.from_dcsr([0, 1], [0, 1, 2], [1, 2], [1, 2], nrows=3, ncols=4),
         "diag": lambda: Vector.from_coo([0, 2], [1, 2], size=4).diag(),
-        "apply": lambda: B.apply(unary.ainv).new(),
+        # A result with no Matrix input; an input that votes caches the result's orientation
+        "outer": lambda: v.outer(w).new(),
         "pickle": lambda: pickle.loads(pickle.dumps(B)),
     }[how]()
     assert A._orientation == ROW
@@ -863,7 +866,7 @@ def test_autocompute_cache(order):
 
 def test_new_tells_matrix_expressions_by_type():
     """``BaseExpression.new`` takes ``order=``, and orients a value autocompute cached, only
-    for an expression that makes a Matrix, not for every 2-d one (a Tensor's is 2-d too).
+    for an expression that makes a Matrix, not for every expression with two dimensions.
     """
     from graphblas.core.base import BaseExpression
 
