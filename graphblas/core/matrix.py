@@ -312,10 +312,12 @@ class Matrix(BaseType):
 
         ``nrows`` and ``ncols`` are ints the operation already checked, and ``orientation``
         is what resolve_orientation returned. Skipping Matrix()'s argument handling (a C
-        Scalar for each dimension) saves about 2 us, a third of a tiny operation. A Recorder
-        and any error take the full path.
+        Scalar for each dimension) saves about 2 us, a third of a tiny operation. A Recorder,
+        dimensions that are not ints, and any error take the full path.
         """
-        if _is_recording():
+        if type(nrows) is not int or type(ncols) is not int or _is_recording():
+            # A Matrix imported with NumPy or Scalar dimensions keeps them, as from
+            # ``ss.import_any`` without nrows; Matrix() gives its result ints.
             order = _LIBRARY_DEFAULT if orientation is None else orientation
             return cls(dtype, nrows, ncols, order=order, name=name)
         try:
