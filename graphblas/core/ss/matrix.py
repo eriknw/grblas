@@ -262,7 +262,8 @@ class MatrixConfig(BaseConfig):
         super().__setitem__(key, val)
         if key.lower() == "format":
             # It changes the orientation in place; see the comment on Matrix._orientation.
-            # Only it: forget also makes a diagonal from a Vector vote.
+            # Other options leave the orientation alone, and forget would also make a
+            # diagonal from a Vector vote.
             forget_orientation(self._parent)
 
 

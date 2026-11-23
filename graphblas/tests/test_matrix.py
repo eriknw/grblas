@@ -2643,9 +2643,9 @@ def test_ss_import_on_view():
 
 
 def test_results_have_int_dimensions():
-    """An operation's result has int dimensions even when an input holds a NumPy integer or a
-    Scalar as a dimension, as Matrix() would give it. Code that sets a Matrix's dimensions
-    itself can leave one there.
+    """An operation's result has int dimensions, as Matrix() gives, even when an input has a
+    NumPy integer or a Scalar as a dimension. Code that sets a Matrix's dimensions itself can
+    leave one there.
     """
     A = Matrix.from_coo([0, 1], [1, 2], [1.0, 2.0], nrows=3, ncols=4)
     A._nrows = np.int32(3)
