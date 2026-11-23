@@ -249,6 +249,29 @@ class Matrix(BaseType):
         return self
 
     @classmethod
+    def _new_output(cls, dtype, nrows, ncols, *, name=None):
+        """Return a new empty Matrix for an operation's result, as ``Matrix()`` would.
+
+        ``nrows`` and ``ncols`` come from the operation's inputs. Skipping Matrix()'s
+        argument handling (a C Scalar for each dimension) saves about 2 us, a third of a
+        tiny operation. A Recorder, dimensions that are not ints, and any error take the
+        full path.
+        """
+        if type(nrows) is not int or type(ncols) is not int or _is_recording():
+            # A Matrix imported with NumPy or Scalar dimensions keeps them, as from
+            # ``ss.import_any`` without nrows; Matrix() gives its result ints.
+            return cls(dtype, nrows, ncols, name=name)
+        try:
+            dtype = lookup_dtype(dtype)
+        except (ValueError, TypeError) as exc:
+            _raise_dtype_or_arraylike("Matrix", dtype, exc)
+        gb_obj = ffi_new("GrB_Matrix*")
+        if lib.GrB_Matrix_new(gb_obj, dtype._carg, nrows, ncols):
+            # Matrix() raises the error with the usual message
+            return cls(dtype, nrows, ncols, name=name)  # pragma: no cover
+        return cls._from_obj(gb_obj, dtype, nrows, ncols, name=name)
+
+    @classmethod
     def _from_obj(cls, gb_obj, dtype, nrows, ncols, *, parent=None, name=None):
         self = object.__new__(cls)
         self.gb_obj = gb_obj
@@ -3828,7 +3851,7 @@ class MatrixExpression(BaseExpression):
     def construct_output(self, dtype=None, *, name=None):
         if dtype is None:
             dtype = self.dtype
-        return Matrix(dtype, self._nrows, self._ncols, name=name)
+        return Matrix._new_output(dtype, self._nrows, self._ncols, name=name)
 
     def __repr__(self):
         from .formatting import format_matrix_expression
@@ -4056,7 +4079,7 @@ class TransposedMatrix:
     def new(self, dtype=None, *, mask=None, name=None, **opts):
         if dtype is None:
             dtype = self.dtype
-        output = Matrix(dtype, self._nrows, self._ncols, name=name)
+        output = Matrix._new_output(dtype, self._nrows, self._ncols, name=name)
         output(mask=mask, **opts) << self
         return output
 
