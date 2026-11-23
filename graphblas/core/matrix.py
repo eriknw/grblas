@@ -258,8 +258,8 @@ class Matrix(BaseType):
         full path.
         """
         if type(nrows) is not int or type(ncols) is not int or _is_recording():
-            # A Matrix imported with NumPy or Scalar dimensions keeps them, as from
-            # ``ss.import_any`` without nrows; Matrix() gives its result ints.
+            # A NumPy integer or a Scalar that some caller stored as a dimension; Matrix()
+            # gives the result ints
             return cls(dtype, nrows, ncols, name=name)
         try:
             dtype = lookup_dtype(dtype)
