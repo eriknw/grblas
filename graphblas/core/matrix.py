@@ -761,8 +761,9 @@ class Matrix(BaseType):
     def orientation(self):
         """How the Matrix is stored: "rowwise" (by row, as CSR) or "columnwise" (by column).
 
-        The orientation does not change the values; it changes which operations are fast
-        and the order of ``to_coo(sort=True)``. Assigning to it converts the Matrix in
+        The orientation does not change the values; it changes which operations are fast,
+        the order of ``to_coo(sort=True)``, and the order of the values a ``repr`` lists
+        when it shows them as a list. Assigning to it converts the Matrix in
         place, as in ``A.orientation = "columnwise"``. Aliases such as "row", "col",
         "C" and "F" are also accepted.
 

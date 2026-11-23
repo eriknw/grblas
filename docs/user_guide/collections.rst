@@ -25,6 +25,11 @@ the name, dtype, and format might be different than what is shown here.
 
 .. image:: ../_static/img/repr-matrix.png
 
+When a grid would show few of its values, the ``__repr__`` lists the values with their row and
+column instead. The list follows the order the Matrix stores them in: by row for a rowwise Matrix
+and by column for a columnwise one (see :attr:`Matrix.orientation <graphblas.Matrix.orientation>`).
+A long list shows only its first values, so which ones appear depends on the orientation too.
+
 Here are common attributes that can be accessed on the Matrix object.
 
 .. code-block:: python
