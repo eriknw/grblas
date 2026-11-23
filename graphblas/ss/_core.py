@@ -39,7 +39,8 @@ def diag(x, k=0, dtype=None, *, order=None, name=None, **opts):
         and ``k<0`` for diagonals below the main diagonal.
     order : {"rowwise", "columnwise"}, optional
         Storage orientation of a new Matrix (see ``Matrix.orientation``).
-        Only for a Vector ``x``.
+        Only for a Vector ``x``. As for ``Vector.diag``, a Matrix made without it does not
+        vote for the orientation of results computed from it.
 
     See Also
     --------
@@ -63,6 +64,7 @@ def diag(x, k=0, dtype=None, *, order=None, name=None, **opts):
         size = x._size + abs(k.value)
         rv = Matrix(dtype, nrows=size, ncols=size, order=order, name=name)
         rv.ss.build_diag(x, k)
+        rv._abstains = order is None  # see Matrix._abstains
     else:
         if order is not None:
             raise TypeError("order= may only be given when making a Matrix from a Vector")

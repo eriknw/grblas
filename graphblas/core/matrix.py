@@ -265,7 +265,14 @@ class Matrix(BaseType):
     # cache. A stale cache can give a new Matrix the wrong orientation, never wrong values.
     # ``A.orientation`` always reads the C library and refreshes the cache, and
     # orientation.VERIFY_CACHE (on in the tests) checks it.
-    __slots__ = "_nrows", "_ncols", "_parent", "_orientation"
+    #
+    # ``_abstains`` is True for a Matrix that ``Vector.diag`` or ``gb.ss.diag`` made from a
+    # Vector without ``order=``. It does not vote (core/orientation.py): nobody chose its
+    # orientation, and a diagonal costs little to read either way, so a vote it made mixed
+    # would let the default pick against the other inputs, at the cost of a transpose of a
+    # large result. Setting its orientation, or ``forget``, makes it vote; other updates
+    # leave it, as they leave the orientation.
+    __slots__ = "_nrows", "_ncols", "_parent", "_orientation", "_abstains"
     ndim = 2
     _is_transposed = False
     _name_counter = itertools.count()
@@ -293,6 +300,7 @@ class Matrix(BaseType):
         self._nrows = nrows.value
         self._ncols = ncols.value
         self._parent = None
+        self._abstains = False
         if resolve:
             orientation = resolve_orientation(None, shape=(self._nrows, self._ncols))
         self._start_orientation(orientation)
@@ -357,6 +365,7 @@ class Matrix(BaseType):
         self._ncols = ncols
         self._parent = parent
         self._orientation = None
+        self._abstains = False
         if _orientation_rules.VERIFY_CACHE and gb_obj[0]:
             get_orientation(self)  # fill the cache for the checks; see VERIFY_CACHE
         return self
@@ -759,7 +768,9 @@ class Matrix(BaseType):
 
         A new Matrix takes the orientation from ``order=`` if given, else from the
         Matrix inputs of the operation that makes it when they agree, else from
-        ``graphblas.config["matrix_orientation"]``. Updating a Matrix, as in
+        ``graphblas.config["matrix_orientation"]``. Inputs with one row or one column do
+        not count, nor does a diagonal from ``Vector.diag()`` without ``order=``, so
+        ``A @ v.diag()`` is oriented like ``A``. Updating a Matrix, as in
         ``C << A @ B``, keeps its orientation.
         """
         return get_orientation(self)

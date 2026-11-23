@@ -720,6 +720,8 @@ class Vector(BaseType):
         order : {"rowwise", "columnwise"}, optional
             Storage orientation of the Matrix. The default is
             ``graphblas.config["matrix_orientation"]``; see ``Matrix.orientation``.
+            Without ``order=``, the Matrix does not vote for the orientation of results
+            computed from it, so ``A @ v.diag()`` is oriented like ``A``.
         name : str, optional
             Name to give the new Matrix.
 
@@ -738,6 +740,7 @@ class Vector(BaseType):
         forget(rv)  # (fills the cache under VERIFY_CACHE)
         if (orientation := resolve_orientation(order, shape=(n, n))) is not None:
             set_new_orientation(rv, orientation)
+        rv._abstains = order is None  # see Matrix._abstains
         return rv
 
     def wait(self, how="materialize"):

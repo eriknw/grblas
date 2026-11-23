@@ -509,8 +509,10 @@ def test_verify_cache_fills_new_matrices(how):
     assert A._orientation == ROW
     hint = lib.GrB_STORAGE_ORIENTATION_HINT
     assert lib.GrB_Matrix_set_INT32(A.gb_obj[0], lib.GrB_COLMAJOR, hint) == 0
+    # A diagonal from a Vector does not vote, but a temporary laid out like it reads its cache
+    use = (lambda: A.isequal(A)) if how == "diag" else (A + A).new
     with pytest.raises(AssertionError, match="Stale orientation cache"):
-        (A + A).new()
+        use()
 
 
 def test_global_orientation():
@@ -729,6 +731,39 @@ def test_vectors_scalars_masks_do_not_vote(C):
     assert row.shape == (1, 4)
     assert col.mxm(row).new().orientation == ROW
     assert make(ROW).ewise_add(col.mxm(row).new()).new().orientation == ROW
+
+
+def test_diagonals_from_vectors_do_not_vote(C, monkeypatch):
+    """A diagonal Matrix made from a Vector without ``order=`` does not vote, so scaling a
+    Matrix by it keeps that Matrix's orientation instead of making a mixed vote that the
+    default decides. With ``order=``, or once its orientation is set, it votes.
+    """
+    v = Vector.from_coo([0, 1, 3], [1, 2, 3], size=4)
+    w = Vector.from_coo([0, 2], [1, 2], size=3)
+    assert v.diag().orientation == ROW  # the default
+    assert (C @ v.diag()).new().orientation == COL
+    assert (w.diag() @ C).new().orientation == COL
+    assert semiring.any_times(C @ v.diag().T).new().orientation == COL
+    assert (C.T @ w.diag()).new().orientation == COL
+    assert (w.diag(1) @ v.diag()).new().orientation == ROW  # no vote: the default
+    with gb.config.set(matrix_orientation=COL):
+        assert (w.diag(1) @ v.diag()).new().orientation == COL
+        assert (make(ROW) @ v.diag()).new().orientation == ROW
+    if suitesparse:
+        assert (C @ gb.ss.diag(v)).new().orientation == COL
+        assert (C @ gb.ss.diag(v, order=ROW)).new().orientation == ROW
+        D = gb.ss.diag(v)
+        D.ss.config["format"] = "by_row"
+        assert (C @ D).new().orientation == ROW
+    # order= makes it vote: mixed, so the default decides
+    assert (C @ v.diag(order=ROW)).new().orientation == ROW
+    assert (C @ v.diag(order=COL)).new().orientation == COL
+    D = v.diag()
+    D.orientation = ROW
+    assert (C @ D).new().orientation == ROW
+    monkeypatch.setattr(orient, "MIXED_VOTE", "first")
+    assert (w.diag() @ C).new().orientation == COL
+    assert (w.diag(order=ROW) @ C).new().orientation == ROW
 
 
 def test_update_keeps_orientation(R, C):

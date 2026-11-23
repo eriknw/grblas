@@ -12,7 +12,8 @@ Every path that creates a Matrix calls ``resolve_orientation``, which returns, i
    global format, and SuiteSparse's MATLAB interface keeps that rule too;
 3. if ``config["propagate_orientation"]`` is true, the orientation of the operation's
    Matrix inputs, when they all agree. Vectors, Scalars, masks and Matrix inputs with one
-   row or one column do not vote (a Vector cast to a Matrix is n-by-1);
+   row or one column do not vote (a Vector cast to a Matrix is n-by-1), nor does a diagonal
+   Matrix made from a Vector without ``order=`` (see ``Matrix._abstains``);
 4. ``config["matrix_orientation"]``. None (the default) leaves the orientation the C
    library gives, which for SuiteSparse:GraphBLAS is its global format,
    ``gb.ss.config["format"]`` (rowwise unless changed). With propagation on, that global
@@ -117,11 +118,13 @@ def forget(matrix):
     Call it after a C call that can change how the Matrix is stored without
     python-graphblas setting the orientation: a GxB_Container load, a pack or an unpack, or
     a format option. With VERIFY_CACHE it reads the C library instead (see VERIFY_CACHE).
+    A diagonal that did not vote (``Matrix._abstains``) votes from then on.
     """
     if VERIFY_CACHE:
         get_orientation(matrix)
     else:
         matrix._orientation = None
+    matrix._abstains = False  # whatever it holds now, it votes
 
 
 def global_orientation():
@@ -149,6 +152,7 @@ def set_orientation(matrix, orientation):
     elif status := _matrix_set(matrix.gb_obj[0], _VALUES[orientation], _HINT):
         check_status(status, matrix)  # pragma: no cover (safety)
     matrix._orientation = orientation
+    matrix._abstains = False  # an orientation someone chose votes
 
 
 def set_new_orientation(matrix, orientation):
@@ -277,6 +281,8 @@ def resolve_orientation(order=None, inputs=(), shape=None):
                 else:
                     flip = False
                     matrix = x
+                if matrix._abstains:
+                    continue
                 # known_orientation, inlined
                 vote = matrix._orientation
                 if vote is None:
